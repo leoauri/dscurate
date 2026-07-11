@@ -11,6 +11,7 @@ tokens are cached in ~/.freesound_oauth.json and refreshed automatically.
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -110,11 +111,67 @@ class OAuth:
 oauth = OAuth()
 
 
-def iter_search(query: str, client: httpx.Client, api_key: str):
+class Stopped(Exception):
+    """User pressed stop while we were waiting out a rate limit."""
+
+
+# ---- request pacing + 429 backoff -----------------------------------------
+# Freesound throttles per credential (~60 req/min + a daily quota), and every
+# file download is one API request, so all API calls go through one pacer.
+MIN_INTERVAL = 1.1  # seconds between requests, ~54/min
+MAX_BACKOFF = 600
+_pace_lock = threading.Lock()
+_last_request = 0.0
+
+
+def _pace():
+    global _last_request
+    with _pace_lock:
+        wait = _last_request + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_request = time.monotonic()
+
+
+def _interruptible_sleep(seconds: float, stop_flag=None):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if stop_flag is not None and stop_flag.is_set():
+            raise Stopped()
+        time.sleep(min(1.0, end - time.monotonic()))
+
+
+def _request(
+    client: httpx.Client, url: str, *, params=None, headers=None,
+    stream=False, status=None, stop_flag=None, timeout=30,
+) -> httpx.Response:
+    """Paced GET that waits out 429s. Caller must close streamed responses."""
+    for attempt in range(6):
+        _pace()
+        req = client.build_request("GET", url, params=params, headers=headers, timeout=timeout)
+        resp = client.send(req, stream=stream)
+        if resp.status_code != 429:
+            return resp
+        resp.close()
+        try:
+            wait = min(float(resp.headers.get("Retry-After", 0)), MAX_BACKOFF)
+        except ValueError:
+            wait = 0
+        wait = wait or min(15 * 2**attempt, MAX_BACKOFF)
+        msg = f"rate limited by Freesound, retrying in {int(wait)}s"
+        log.warning(msg)
+        if status is not None:
+            status["message"] = msg
+        _interruptible_sleep(wait, stop_flag)
+    raise FreesoundError("Freesound keeps rate limiting (429) — try again later.")
+
+
+def iter_search(query: str, client: httpx.Client, api_key: str, status=None, stop_flag=None):
     """Yield sound metadata dicts for a CC0 text search, in relevance order."""
     page = 1
     while True:
-        resp = client.get(
+        resp = _request(
+            client,
             f"{API_ROOT}/search/text/",
             params={
                 "query": query,
@@ -124,11 +181,14 @@ def iter_search(query: str, client: httpx.Client, api_key: str):
                 "page": page,
                 "token": api_key,
             },
-            timeout=30,
+            status=status,
+            stop_flag=stop_flag,
         )
         if resp.status_code == 401:
             raise FreesoundError("Freesound rejected the API key (401).")
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            # don't propagate httpx's message — its URL contains the api key
+            raise FreesoundError(f"Freesound search failed (HTTP {resp.status_code}).")
         data = resp.json()
         yield from data["results"]
         if not data.get("next"):
@@ -136,14 +196,20 @@ def iter_search(query: str, client: httpx.Client, api_key: str):
         page += 1
 
 
-def _download_original(client: httpx.Client, sound_id: int, dest: Path) -> None:
+def _download_original(
+    client: httpx.Client, sound_id: int, dest: Path, status=None, stop_flag=None
+) -> None:
     for attempt in (0, 1):
-        with client.stream(
-            "GET",
+        resp = _request(
+            client,
             f"{API_ROOT}/sounds/{sound_id}/download/",
             headers={"Authorization": f"Bearer {oauth.token()}"},
+            stream=True,
+            status=status,
+            stop_flag=stop_flag,
             timeout=300,
-        ) as resp:
+        )
+        try:
             if resp.status_code == 401 and attempt == 0:
                 oauth.refresh()
                 continue
@@ -152,6 +218,8 @@ def _download_original(client: httpx.Client, sound_id: int, dest: Path) -> None:
                 for chunk in resp.iter_bytes(1 << 16):
                     f.write(chunk)
             return
+        finally:
+            resp.close()
 
 
 def download_batch(
@@ -174,39 +242,42 @@ def download_batch(
     oauth.token()  # fail fast if not authorized
     audio_dir.mkdir(parents=True, exist_ok=True)
     n_new = 0
-    with httpx.Client(follow_redirects=True) as client:
-        for meta in iter_search(query, client, api_key):
-            if stop_flag.is_set():
-                status["message"] = "stopped by user"
-                break
-            remaining = max_total_bytes - store.total_bytes()
-            if remaining < MIN_REMAINING:
-                status["message"] = "size budget reached"
-                break
-            if store.has_sound(meta["id"]):
-                continue
-            if meta.get("filesize", 0) > remaining:
-                continue  # doesn't fit — try smaller results further down
-            ext = meta.get("type") or "wav"
-            fname = f"{meta['id']}.{ext}"
-            fpath = audio_dir / fname
-            try:
-                _download_original(client, meta["id"], fpath)
-            except (httpx.HTTPError, FreesoundError) as e:
-                log.warning("failed to download sound %s: %s", meta["id"], e)
-                fpath.unlink(missing_ok=True)
-                if isinstance(e, FreesoundError):
-                    raise  # auth problem — no point continuing
-                continue
-            nbytes = fpath.stat().st_size
-            store.add_sound(meta, fname, nbytes)
-            n_new += 1
-            if on_downloaded is not None:
-                on_downloaded(meta["id"])
-            status.update(
-                total_bytes=store.total_bytes(),
-                downloaded_count=n_new,
-                message=f"downloaded {meta['name']!r}",
-            )
+    try:
+        with httpx.Client(follow_redirects=True) as client:
+            for meta in iter_search(query, client, api_key, status, stop_flag):
+                if stop_flag.is_set():
+                    status["message"] = "stopped by user"
+                    break
+                remaining = max_total_bytes - store.total_bytes()
+                if remaining < MIN_REMAINING:
+                    status["message"] = "size budget reached"
+                    break
+                if store.has_sound(meta["id"]):
+                    continue
+                if meta.get("filesize", 0) > remaining:
+                    continue  # doesn't fit — try smaller results further down
+                ext = meta.get("type") or "wav"
+                fname = f"{meta['id']}.{ext}"
+                fpath = audio_dir / fname
+                try:
+                    _download_original(client, meta["id"], fpath, status, stop_flag)
+                except (httpx.HTTPError, FreesoundError, Stopped) as e:
+                    fpath.unlink(missing_ok=True)
+                    if isinstance(e, (FreesoundError, Stopped)):
+                        raise  # auth problem or persistent throttling — stop the run
+                    log.warning("failed to download sound %s: %s", meta["id"], e)
+                    continue
+                nbytes = fpath.stat().st_size
+                store.add_sound(meta, fname, nbytes)
+                n_new += 1
+                if on_downloaded is not None:
+                    on_downloaded(meta["id"])
+                status.update(
+                    total_bytes=store.total_bytes(),
+                    downloaded_count=n_new,
+                    message=f"downloaded {meta['name']!r}",
+                )
+    except Stopped:
+        status["message"] = "stopped by user"
     status.update(total_bytes=store.total_bytes(), downloaded_count=n_new)
     return n_new

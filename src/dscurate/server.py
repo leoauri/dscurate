@@ -8,6 +8,7 @@ Three things run concurrently:
 
 import argparse
 import logging
+import re
 import threading
 import time
 import webbrowser
@@ -123,8 +124,9 @@ def start_download(req: DownloadReq):
             )
         except Exception as e:
             log.exception("download failed")
-            download_status["error"] = str(e)
-            download_status["message"] = f"failed: {e}"
+            detail = re.sub(r"token=[^&\s]+", "token=***", str(e))
+            download_status["error"] = detail
+            download_status["message"] = f"failed: {detail}"
         finally:
             download_status["running"] = False
 
