@@ -7,6 +7,7 @@ Three things run concurrently:
 """
 
 import argparse
+import functools
 import logging
 import re
 import threading
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -202,12 +203,36 @@ def oauth_code(req: CodeReq):
     return {"ok": True}
 
 
+# formats browsers can play natively; anything else is transcoded for playback
+BROWSER_OK = {".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac", ".opus", ".webm"}
+
+
+@functools.lru_cache(maxsize=16)
+def _transcode_wav(path_str: str) -> bytes:
+    import io
+
+    import soundfile as sf
+
+    data, sr = sf.read(path_str)
+    buf = io.BytesIO()
+    sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
 @app.get("/audio/{sound_id}")
 def get_audio(sound_id: int):
     fp = store.filepath(sound_id)
     if fp is None or not (AUDIO_DIR / fp).exists():
         raise HTTPException(404, "no such sound")
-    return FileResponse(AUDIO_DIR / fp)
+    path = AUDIO_DIR / fp
+    if path.suffix.lower() in BROWSER_OK:
+        return FileResponse(path)
+    try:
+        wav = _transcode_wav(str(path))
+    except Exception as e:
+        log.exception("transcode failed for %s", path)
+        raise HTTPException(500, f"cannot decode {path.suffix} file: {e}")
+    return Response(content=wav, media_type="audio/wav")
 
 
 @app.get("/")
