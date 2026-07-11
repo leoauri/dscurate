@@ -21,9 +21,16 @@ CREATE TABLE IF NOT EXISTS sounds (
     label TEXT,                      -- user-assigned class, NULL = unlabeled
     embedding BLOB,                  -- float32 vector, NULL until computed
     emb_dim INTEGER,
-    x REAL, y REAL                   -- 2d layout coords
+    ux REAL, uy REAL,                -- base 2d layout (UMAP, label-independent)
+    x REAL, y REAL                   -- display coords (base + label transform)
 );
 """
+
+MIGRATIONS = [
+    "ALTER TABLE sounds ADD COLUMN ux REAL",
+    "ALTER TABLE sounds ADD COLUMN uy REAL",
+    "UPDATE sounds SET ux=x, uy=y WHERE ux IS NULL AND x IS NOT NULL",
+]
 
 
 class Store:
@@ -33,6 +40,11 @@ class Store:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        for stmt in MIGRATIONS:
+            try:
+                self._conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass  # column already exists
         self._conn.commit()
 
     def add_sound(self, meta: dict, filepath: str, nbytes: int):
@@ -116,13 +128,31 @@ class Store:
             )
             self._conn.commit()
 
-    def set_coords(self, ids: list[int], coords: np.ndarray):
+    def set_base_coords(self, ids: list[int], coords: np.ndarray):
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE sounds SET ux=?, uy=? WHERE id=?",
+                [(float(coords[i, 0]), float(coords[i, 1]), sid) for i, sid in enumerate(ids)],
+            )
+            self._conn.commit()
+
+    def set_display_coords(self, ids: list[int], coords: np.ndarray):
         with self._lock:
             self._conn.executemany(
                 "UPDATE sounds SET x=?, y=? WHERE id=?",
                 [(float(coords[i, 0]), float(coords[i, 1]), sid) for i, sid in enumerate(ids)],
             )
             self._conn.commit()
+
+    def base_coords(self) -> tuple[list[int], np.ndarray, list[str | None]]:
+        """All sounds with a base layout position: (ids, coords, labels)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, ux, uy, label FROM sounds WHERE ux IS NOT NULL ORDER BY id"
+            ).fetchall()
+        ids = [r["id"] for r in rows]
+        coords = np.array([[r["ux"], r["uy"]] for r in rows], dtype=np.float64).reshape(-1, 2)
+        return ids, coords, [r["label"] for r in rows]
 
     def filepaths_for_label(self, label: str) -> list[tuple[int, str]]:
         with self._lock:

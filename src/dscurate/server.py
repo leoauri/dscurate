@@ -40,22 +40,37 @@ _dl_stop = threading.Event()
 download_status: dict = {"running": False, "message": ""}
 
 # ---- auto layout ----
-_layout_dirty = threading.Event()
+# "base" = re-run UMAP (embeddings changed, slow); "labels" = re-apply the
+# label transform to existing base coords (labels changed, instant).
+_layout_wake = threading.Event()
+_dirty_lock = threading.Lock()
+_dirty: set = set()
 layout_status: dict = {"running": False, "message": "", "fits": 0}
 
 
-def mark_layout_dirty():
-    _layout_dirty.set()
+def mark_dirty(kind: str):
+    with _dirty_lock:
+        _dirty.add(kind)
+    _layout_wake.set()
 
 
 def _auto_layout_loop():
     while True:
-        _layout_dirty.wait()
-        time.sleep(2)  # debounce: let a burst of changes settle
-        _layout_dirty.clear()
+        _layout_wake.wait()
+        with _dirty_lock:
+            base_pending = "base" in _dirty
+        # debounce: batch a burst of embeddings; label edits apply near-instantly
+        time.sleep(2 if base_pending else 0.3)
+        with _dirty_lock:
+            kinds = _dirty.copy()
+            _dirty.clear()
+            _layout_wake.clear()
         layout_status["running"] = True
         try:
-            layout.compute_layout(store, layout_status)
+            if "base" in kinds:
+                layout.compute_layout(store, layout_status)  # ends with apply_labels
+            elif "labels" in kinds:
+                layout.apply_labels(store, layout_status)
             layout_status["fits"] += 1
         except Exception as e:
             log.exception("layout failed")
@@ -149,7 +164,7 @@ def enqueue_missing():
 
 @app.post("/api/layout")
 def request_layout():
-    mark_layout_dirty()
+    mark_dirty("base")
     return {"ok": True}
 
 
@@ -158,7 +173,7 @@ def set_label(req: LabelReq):
     if not req.ids:
         raise HTTPException(400, "no ids given")
     store.set_labels(req.ids, req.label or None)
-    mark_layout_dirty()
+    mark_dirty("labels")
     return {"ok": True}
 
 
@@ -168,7 +183,7 @@ def delete_class(label: str):
     for _, fp in items:
         (AUDIO_DIR / fp).unlink(missing_ok=True)
     store.delete_sounds([i for i, _ in items])
-    mark_layout_dirty()
+    mark_dirty("labels")
     return {"ok": True, "deleted": len(items)}
 
 
@@ -217,7 +232,7 @@ def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(DATA_DIR / "dscurate.sqlite")
 
-    embed_worker = EmbedWorker(store, AUDIO_DIR, on_embedded=mark_layout_dirty)
+    embed_worker = EmbedWorker(store, AUDIO_DIR, on_embedded=lambda: mark_dirty("base"))
     embed_worker.enqueue_missing()
     threading.Thread(target=_auto_layout_loop, daemon=True).start()
 
