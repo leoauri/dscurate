@@ -41,6 +41,7 @@
   .classrow .del { padding: 1px 6px; margin: 0; font-size: 11px; }
   #tooltip { position: absolute; pointer-events: none; background: #000c; color: #fff;
              padding: 3px 7px; border-radius: 4px; font-size: 12px; display: none; z-index: 5; }
+  #btn-fit { position: absolute; top: 10px; right: 10px; z-index: 6; background: #1d2026dd; }
   #selinfo { color: #e8c46a; }
   #nowplaying { color: #9fd49f; display: block; margin-top: 4px; min-height: 1.2em;
                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -83,8 +84,9 @@
   <button id="btn-stopaudio">&#9632; stop sound</button>
   <span id="nowplaying"></span>
   <small>drag = box-select · click point = play + select ·
-    click class name = assign to selection · wheel = zoom ·
-    right-drag / space-drag = pan · Esc = stop sound</small>
+    click class name = assign to selection · two-finger scroll = pan ·
+    pinch / ctrl+scroll = zoom · right-drag / space-drag = pan ·
+    f = fit all · Esc = stop sound</small>
 
   <h2>Dataset</h2>
   <div id="dsinfo"></div>
@@ -92,6 +94,7 @@
 <div id="main">
   <canvas id="canvas"></canvas>
   <div id="tooltip"></div>
+  <button id="btn-fit" title="zoom to fit all points (f)">&#8689; fit all</button>
 </div>
 
 <script>
@@ -408,15 +411,57 @@ canvas.addEventListener("pointerup", e => {
   $("selinfo").textContent = `${selected.size} selected`;
   draw();
 });
-canvas.addEventListener("wheel", e => {
-  e.preventDefault();
-  const f = Math.exp(-e.deltaY * 0.002);
-  const px = e.offsetX, py = e.offsetY;
+function zoomAt(px, py, f) {
   view.x += px / view.k - px / (view.k * f);
   view.y += py / view.k - py / (view.k * f);
   view.k *= f;
   draw();
+}
+
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (e.ctrlKey) {
+    // mac trackpad pinch arrives as ctrl+wheel (also plain ctrl+scroll)
+    zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * 0.01));
+  } else {
+    // two-finger scroll pans
+    view.x += e.deltaX / view.k;
+    view.y += e.deltaY / view.k;
+    draw();
+  }
 }, { passive: false });
+
+// Safari reports pinch via gesture events instead of ctrl+wheel
+let gestureScale = 1;
+canvas.addEventListener("gesturestart", e => { e.preventDefault(); gestureScale = e.scale; });
+canvas.addEventListener("gesturechange", e => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  zoomAt(e.clientX - r.left, e.clientY - r.top, e.scale / gestureScale);
+  gestureScale = e.scale;
+});
+canvas.addEventListener("gestureend", e => e.preventDefault());
+
+function fitView() {
+  const pts = sounds.filter(s => s.ax != null);
+  const w = canvas.clientWidth, h = canvas.clientHeight, m = 40, pad = 30;
+  if (!pts.length) { view = { x: 0, y: 0, k: 1 }; draw(); return; }
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const s of pts) {
+    const bx = m + s.ax * (w - 2*m), by = m + s.ay * (h - 2*m);
+    xmin = Math.min(xmin, bx); xmax = Math.max(xmax, bx);
+    ymin = Math.min(ymin, by); ymax = Math.max(ymax, by);
+  }
+  const spanx = Math.max(xmax - xmin, 1), spany = Math.max(ymax - ymin, 1);
+  view.k = Math.min((w - 2*pad) / spanx, (h - 2*pad) / spany);
+  view.x = xmin - (w / view.k - spanx) / 2;
+  view.y = ymin - (h / view.k - spany) / 2;
+  draw();
+}
+$("btn-fit").onclick = fitView;
+window.addEventListener("keydown", e => {
+  if (e.key === "f" && e.target.tagName !== "INPUT") fitView();
+});
 
 resize();
 renderClasses();
