@@ -58,21 +58,21 @@ def mark_dirty(kind: str):
 def _auto_layout_loop():
     while True:
         _layout_wake.wait()
-        with _dirty_lock:
-            base_pending = "base" in _dirty
-        # debounce: batch a burst of embeddings; label edits apply near-instantly
-        time.sleep(2 if base_pending else 0.3)
+        time.sleep(0.3)  # batch rapid label edits
         with _dirty_lock:
             kinds = _dirty.copy()
             _dirty.clear()
             _layout_wake.clear()
         layout_status["running"] = True
         try:
-            if "base" in kinds:
-                layout.compute_layout(store, layout_status)  # ends with apply_labels
-            elif "labels" in kinds:
+            if "labels" in kinds:
+                # instant feedback first; the slow refit follows
                 layout.apply_labels(store, layout_status)
-            layout_status["fits"] += 1
+                layout_status["fits"] += 1
+            if "base" in kinds:
+                time.sleep(1.7)  # let a download/embed burst settle
+                layout.compute_layout(store, layout_status)  # ends with apply_labels
+                layout_status["fits"] += 1
         except Exception as e:
             log.exception("layout failed")
             layout_status["message"] = f"layout failed: {e}"
@@ -174,7 +174,8 @@ def set_label(req: LabelReq):
     if not req.ids:
         raise HTTPException(400, "no ids given")
     store.set_labels(req.ids, req.label or None)
-    mark_dirty("labels")
+    mark_dirty("labels")  # instant transform
+    mark_dirty("base")    # refit with the updated classifier
     return {"ok": True}
 
 
@@ -185,6 +186,7 @@ def delete_class(label: str):
         (AUDIO_DIR / fp).unlink(missing_ok=True)
     store.delete_sounds([i for i, _ in items])
     mark_dirty("labels")
+    mark_dirty("base")
     return {"ok": True, "deleted": len(items)}
 
 

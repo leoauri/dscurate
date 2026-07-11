@@ -33,12 +33,17 @@ uv run dscurate            # opens http://127.0.0.1:8765
 2. **Embedding & layout run automatically.** Each file is embedded the moment
    it lands (CLAP `laion/clap-htsat-unfused` 512-d + Audiobox Aesthetics
    CE/CU/PC/PQ, concatenated). The 2D map has two stages: a UMAP base layout
-   of the latents that refits only when new embeddings arrive (warm-started
-   from the previous layout and Procrustes-aligned to it, so existing points
-   barely move), plus an instant label transform — labeled sounds contract
-   toward their class centroid and class centroids push apart, so labeling
-   gives immediate feedback without disturbing the rest of the map. First
-   embed run downloads model weights from Hugging Face.
+   that refits when embeddings or labels change (warm-started from the
+   previous layout and Procrustes-aligned to it, so refits drift rather than
+   jump), plus an instant label transform — labeled sounds contract toward
+   their class centroid and class centroids push apart — for immediate
+   feedback while the refit runs. The base fit is supervised through a
+   classifier: a logistic regression trained on your labels scores every
+   sound and the predicted class probabilities are appended to the latents,
+   so *unlabeled* sounds drift toward the class they're predicted to belong
+   to. The effect needs ≥2 classes with ≥2 examples each, and strengthens
+   with more (and more balanced) labels. First embed run downloads model
+   weights from Hugging Face.
 3. **Curate** — box-drag to select points, click a class name to assign
    (create any class you like; `yes`/`no` are pre-seeded). Click a point to
    play it; ■ or Esc stops playback. `delete` on a class removes those sounds

@@ -1,20 +1,23 @@
-"""2D layout in two stages: a stable UMAP base map + a fast label transform.
+"""2D layout in two stages: a supervised UMAP base map + a fast label transform.
 
-Stage 1 (compute_layout, slow, runs when embeddings change): unsupervised UMAP
-of the latent vectors. Kept visually stable across refits by warm-starting
-from the previous base layout (new points initialize at their nearest
-already-placed neighbor) and Procrustes-aligning the result onto the previous
-layout — a UMAP embedding is only defined up to rotation/scale anyway.
+Stage 1 (compute_layout, slow, runs when embeddings OR labels change): UMAP of
+the latent vectors, augmented with predicted class probabilities — a logistic
+regression trained on the current labels scores every sound, and the scaled
+probability vector is appended to its latents. This moves *unlabeled* sounds
+toward the class they're predicted to belong to (uncertain ones sit between
+clusters), with an effect that strengthens as more labels accumulate. Refits
+stay visually stable by warm-starting from the previous base layout (new
+points initialize at their nearest already-placed neighbor) and Procrustes-
+aligning the result onto the previous layout — a UMAP embedding is only
+defined up to rotation/scale anyway.
 
 Stage 2 (apply_labels, instant, runs whenever labels change): labeled points
-contract toward their class centroid and class centroids push apart, so same
-classes move together and different classes move further apart — without
-re-running UMAP, so nothing else on the map moves at all.
+contract toward their class centroid and class centroids push apart, giving
+immediate feedback while stage 1 recomputes in the background.
 
-We deliberately do NOT feed labels to UMAP itself: its categorical target can
-only reweight existing neighbor-graph edges, which measurably fails to pull
-together same-class sounds that aren't already neighbors, while making every
-refit rearrange the whole map.
+We deliberately do NOT use UMAP's own target supervision: its categorical
+target can only reweight existing neighbor-graph edges, which measurably fails
+to pull together same-class sounds that aren't already neighbors.
 """
 
 import logging
@@ -24,8 +27,28 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 INIT_SCALE = 10.0   # stored coords are ~[0,1]; UMAP layouts naturally span ~10s
-CONTRACT = 0.45     # how far labeled points move toward their class centroid
+AUG_WEIGHT = 2.0    # weight of predicted-class-probability dims vs unit-norm latents
+CONTRACT = 0.35     # how far labeled points move toward their class centroid
 SEPARATE = 0.08     # how far each class centroid is pushed away from the others
+
+
+def _augmented_features(X: np.ndarray, labels: list[str | None]) -> np.ndarray:
+    """Append scaled class-probability dims when the labels can support it:
+    at least two classes with at least two examples each."""
+    counts: dict[str, int] = {}
+    for l in labels:
+        if l is not None:
+            counts[l] = counts.get(l, 0) + 1
+    classes = sorted(c for c, n in counts.items() if n >= 2)
+    if len(classes) < 2:
+        return X
+    idx = [i for i, l in enumerate(labels) if l in classes]
+    y = [classes.index(labels[i]) for i in idx]
+    from sklearn.linear_model import LogisticRegression
+
+    clf = LogisticRegression(max_iter=1000, C=10).fit(X[idx], y)
+    P = clf.predict_proba(X).astype(np.float32)
+    return np.hstack([X, AUG_WEIGHT * P])
 
 
 def _procrustes(A: np.ndarray, B: np.ndarray, pts: np.ndarray) -> np.ndarray:
@@ -46,6 +69,8 @@ def compute_layout(store, status: dict | None = None) -> int:
     if len(ids) < 5:
         status["message"] = f"need at least 5 embedded sounds, have {len(ids)}"
         return 0
+
+    X = _augmented_features(X, store.labels_for(ids))
 
     prev_ids, prev_coords, _ = store.base_coords()
     prev = {sid: prev_coords[i] for i, sid in enumerate(prev_ids)}
