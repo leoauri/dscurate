@@ -5,38 +5,49 @@ with audio characteristic models, and curate them on a 2D map in the browser.
 
 ## Setup
 
-1. Get a Freesound API key at <https://freesound.org/apiv2/apply> and either
-   `export FREESOUND_API_KEY=...` or put it in `~/.freesound_api_key`.
+1. Create an API credential at <https://freesound.org/apiv2/apply>:
+   - put the **client secret / api key** in `~/.freesound_api_key`
+     (or `FREESOUND_API_KEY`),
+   - put the **client id** in `~/.freesound_client_id`
+     (or `FREESOUND_CLIENT_ID`),
+   - optionally set the credential's redirect URI to
+     `http://localhost:8765/oauth/callback` — then the "Connect Freesound"
+     link flows straight back into the app. Without it, Freesound shows you
+     an authorization code to paste into the sidebar instead.
 2. Run the server:
 
 ```sh
 uv run dscurate            # opens http://127.0.0.1:8765
 ```
 
+3. Click **Connect Freesound account** once; the OAuth token is cached in
+   `~/.freesound_oauth.json` and refreshed automatically.
+
 ## Workflow
 
 1. **Download** — searches Freesound for the query (default `horn`, any field,
-   CC0 license only) and downloads HQ-MP3 previews in relevance order until the
-   byte budget (default 1024 MB) of *new* audio is reached. Already-downloaded
-   sounds are skipped, so running it again with a budget fetches *more* sounds.
-2. **Compute embeddings** — builds one latent vector per sound:
-   CLAP (`laion/clap-htsat-unfused`, 512-d, unit-normalized) concatenated with
-   Audiobox Aesthetics (CE/CU/PC/PQ, rescaled). First run downloads the model
-   weights from Hugging Face.
-3. **Fit layout** — semi-supervised UMAP into 2D. Unlabeled sounds are placed
-   by latent similarity; labeled sounds additionally pull their class together
-   and push other classes apart (`target_weight=0.6`).
-4. **Curate** — box-drag to select points, click a class name to assign
+   CC0 license only) and downloads **original files** via OAuth2 in relevance
+   order until the **total dataset size** reaches the limit (default 1024 MB).
+   Sounds already present are skipped; oversized files that don't fit the
+   remaining budget are passed over in favor of smaller ones.
+2. **Embedding & layout run automatically.** Each file is embedded the moment
+   it lands (CLAP `laion/clap-htsat-unfused` 512-d + Audiobox Aesthetics
+   CE/CU/PC/PQ, concatenated), and the 2D map refits continuously as
+   embeddings and labels change — semi-supervised UMAP: unlabeled sounds are
+   placed by latent similarity, labeled sounds pull their class together and
+   push other classes apart. First embed run downloads model weights from
+   Hugging Face.
+3. **Curate** — box-drag to select points, click a class name to assign
    (create any class you like; `yes`/`no` are pre-seeded). Click a point to
-   play it. With "refit layout after labeling" on, the map re-fits after each
-   assignment. `delete` on a class removes those sounds *and their files*,
-   then Download again to top the dataset back up.
+   play it; ■ or Esc stops playback. `delete` on a class removes those sounds
+   *and their files* — then Download again to top the dataset back up to the
+   size limit.
 
 Data lives in `data/` (sqlite + audio files), gitignored.
 
 ## Notes
 
-- Downloads are the HQ MP3 previews, not the original uploads — originals
-  need OAuth2; previews only need the API token and are format-normalized.
-- Embedding models load lazily and independently: if one fails to install or
-  load, the other still works (see server log).
+- Original files come in whatever format was uploaded (wav/aiff/flac/mp3/ogg…).
+  Browser playback covers the common ones; embedding decodes via libsndfile.
+- Embedding models load lazily and independently: if one fails to load, the
+  other still works (see server log).

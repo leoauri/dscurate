@@ -26,9 +26,13 @@
   button.primary:hover { background: #35589f; }
   button.danger { border-color: #7a3a3a; }
   button:disabled { opacity: .45; cursor: default; }
-  #status { margin-top: 10px; padding: 8px; border-radius: 5px; background: #14161b;
-            min-height: 3em; white-space: pre-wrap; color: #9fd49f; }
-  #status.error { color: #e08a8a; }
+  a { color: #7aa7e8; }
+  .statusline { margin: 3px 0; padding: 5px 8px; border-radius: 5px; background: #14161b;
+                white-space: pre-wrap; }
+  .statusline .tag { color: #8a8f9a; }
+  .statusline.err { color: #e08a8a; }
+  #oauth-box { padding: 8px; border-radius: 5px; background: #14161b; margin-bottom: 6px; }
+  .ok { color: #9fd49f; }
   .classrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
   .swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
   .classrow .name { flex: 1; cursor: pointer; padding: 2px 4px; border-radius: 4px; }
@@ -38,6 +42,8 @@
   #tooltip { position: absolute; pointer-events: none; background: #000c; color: #fff;
              padding: 3px 7px; border-radius: 4px; font-size: 12px; display: none; z-index: 5; }
   #selinfo { color: #e8c46a; }
+  #nowplaying { color: #9fd49f; display: block; margin-top: 4px; min-height: 1.2em;
+                overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   small { color: #8a8f9a; }
 </style>
 </head>
@@ -45,18 +51,22 @@
 <div id="sidebar">
   <h1>dscurate</h1>
 
-  <h2>1 · Download from Freesound</h2>
-  <label>query (CC0 only)</label>
+  <h2>Freesound</h2>
+  <div id="oauth-box">checking…</div>
+  <label>query (CC0 only, any field)</label>
   <input type="text" id="query" value="horn">
-  <label>max new audio (MB)</label>
+  <label>total dataset size limit (MB)</label>
   <input type="number" id="maxmb" value="1024" min="1">
   <button class="primary" id="btn-download">Download</button>
+  <button id="btn-stop">stop download</button>
 
-  <h2>2 · Analyse</h2>
-  <button class="primary" id="btn-embed">Compute embeddings</button>
-  <button class="primary" id="btn-layout">Fit layout</button>
-  <label style="margin-top:8px"><input type="checkbox" id="autofit" checked>
-    refit layout after labeling</label>
+  <h2>Pipeline</h2>
+  <div class="statusline" id="st-download"><span class="tag">download</span> idle</div>
+  <div class="statusline" id="st-embed"><span class="tag">embed</span> idle</div>
+  <div class="statusline" id="st-layout"><span class="tag">layout</span> idle</div>
+  <small>embedding and layout run automatically as sounds arrive</small><br>
+  <button id="btn-embed">re-embed missing</button>
+  <button id="btn-layout">refit layout</button>
 
   <h2>Classes</h2>
   <div id="classes"></div>
@@ -68,12 +78,13 @@
     <span id="selinfo">0 selected</span>
     <button id="btn-unlabel">clear label</button>
   </div>
-  <small>drag = box-select · click point = play + select ·
-    click class name = assign to selection · wheel = zoom · right-drag / space-drag = pan</small>
 
-  <h2>Job</h2>
-  <div id="status">idle</div>
-  <button id="btn-stop">stop job</button>
+  <h2>Playback</h2>
+  <button id="btn-stopaudio">&#9632; stop sound</button>
+  <span id="nowplaying"></span>
+  <small>drag = box-select · click point = play + select ·
+    click class name = assign to selection · wheel = zoom ·
+    right-drag / space-drag = pan · Esc = stop sound</small>
 
   <h2>Dataset</h2>
   <div id="dsinfo"></div>
@@ -88,10 +99,10 @@ const $ = id => document.getElementById(id);
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
 
 let sounds = [];            // from /api/state, with animated ax/ay coords
-let classes = [];           // class names ever seen this session (plus from server)
+let classes = ["yes", "no"];
 let selected = new Set();
 let view = { x: 0, y: 0, k: 1 };   // pan/zoom: screen = (pt - xy) * k
-let jobWasRunning = false;
+let lastFits = -1, lastClassSig = "";
 let audio = null;
 
 const PALETTE = ["#e15759","#4e9af1","#59a14f","#edc948","#b07aa1","#f28e2b",
@@ -137,8 +148,8 @@ function draw() {
 }
 
 // ---- animation of layout changes ----
-let animFrom = null, animT0 = 0;
-function animateTo() {
+let animT0 = 0, animFrom = null;
+function animateToTargets() {
   animFrom = new Map(sounds.map(s => [s.id, [s.ax, s.ay]]));
   animT0 = performance.now();
   requestAnimationFrame(stepAnim);
@@ -146,8 +157,8 @@ function animateTo() {
 function stepAnim(t) {
   const u = Math.min(1, (t - animT0) / 600), e = u*u*(3-2*u);
   for (const s of sounds) {
-    const from = animFrom.get(s.id);
     if (s.x == null) { s.ax = s.ay = null; continue; }
+    const from = animFrom.get(s.id);
     if (!from || from[0] == null) { s.ax = s.x; s.ay = s.y; continue; }
     s.ax = from[0] + (s.x - from[0]) * e;
     s.ay = from[1] + (s.y - from[1]) * e;
@@ -156,51 +167,93 @@ function stepAnim(t) {
   if (u < 1) requestAnimationFrame(stepAnim);
 }
 
-// ---- state sync ----
-async function refresh(animate = false) {
-  const st = await (await fetch("/api/state")).json();
+// ---- state sync: one poll loop drives everything ----
+function applyState(st, animate) {
+  const old = new Map(sounds.map(s => [s.id, s]));
   sounds = st.sounds.map(s => {
-    const old = sounds.find(o => o.id === s.id);
-    return { ...s, ax: old ? old.ax : s.x, ay: old ? old.ay : s.y };
+    const o = old.get(s.id);
+    return { ...s, ax: o ? o.ax : s.x, ay: o ? o.ay : s.y };
   });
+  for (const id of [...selected]) if (!sounds.some(s => s.id === id)) selected.delete(id);
   for (const c of st.classes) if (!classes.includes(c)) classes.push(c);
-  renderClasses();
+  const sig = classes.join("|") + "::" + sounds.map(s => s.label).join(",");
+  if (sig !== lastClassSig) { renderClasses(); lastClassSig = sig; }
+  $("selinfo").textContent = `${selected.size} selected`;
   $("dsinfo").textContent =
     `${sounds.length} sounds · ${(st.total_bytes/1048576).toFixed(1)} MB · ` +
     `${sounds.filter(s => s.has_embedding).length} embedded`;
-  updateJob(st.job);
-  if (animate) animateTo(); else { for (const s of sounds) if (s.ax == null) { s.ax = s.x; s.ay = s.y; } draw(); }
+  if (animate) animateToTargets();
+  else { for (const s of sounds) if (s.ax == null && s.x != null) { s.ax = s.x; s.ay = s.y; } draw(); }
 }
 
-function updateJob(job) {
-  const el = $("status");
-  el.classList.toggle("error", !!job.error);
-  if (job.running) {
-    let extra = "";
-    if (job.job === "download" && job.downloaded_bytes != null)
-      extra = `\n${(job.downloaded_bytes/1048576).toFixed(1)} MB, ${job.downloaded_count} files`;
-    if (job.job === "embed" && job.total) extra = `\n${job.done}/${job.total}`;
-    el.textContent = `${job.job}: ${job.message || "..."}${extra}`;
-  } else {
-    el.textContent = job.job ? `${job.job} finished: ${job.message || "done"}` : "idle";
+function setStatus(id, text, err) {
+  const el = $(id);
+  el.classList.toggle("err", !!err);
+  el.innerHTML = `<span class="tag">${id.slice(3)}</span> `;
+  el.appendChild(document.createTextNode(text));
+}
+
+function renderOauth(o) {
+  const box = $("oauth-box");
+  if (o.connected) { box.innerHTML = '<span class="ok">&#10003; Freesound connected</span>'; return; }
+  box.innerHTML = "";
+  if (o.error) {
+    const d = document.createElement("div");
+    d.textContent = o.error; d.style.color = "#e08a8a";
+    box.appendChild(d);
   }
-  for (const b of ["btn-download","btn-embed","btn-layout"])
-    $(b).disabled = job.running;
-  if (jobWasRunning && !job.running) refresh(job.job === "layout");
-  jobWasRunning = job.running;
+  if (o.authorize_url) {
+    const a = document.createElement("a");
+    a.href = o.authorize_url; a.target = "_blank";
+    a.textContent = "Connect Freesound account ↗";
+    box.appendChild(a);
+    const hint = document.createElement("div");
+    hint.innerHTML = '<small>if not redirected back, paste the code:</small>';
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:4px;margin-top:4px";
+    const inp = document.createElement("input");
+    inp.type = "text"; inp.placeholder = "authorization code";
+    const btn = document.createElement("button");
+    btn.textContent = "ok";
+    btn.onclick = async () => {
+      await post("/api/oauth/code", { code: inp.value.trim() });
+      pollNow();
+    };
+    row.append(inp, btn);
+    box.append(hint, row);
+  }
 }
 
-async function poll() {
-  try {
-    const st = await (await fetch("/api/state")).json();
-    updateJob(st.job);
-    if (st.job.running && st.job.job === "download") {
-      // show points appearing as they arrive
-      if (st.sounds.length !== sounds.length) refresh();
-    }
-  } catch (e) {}
-  setTimeout(poll, 1200);
+let lastOauthSig = "";
+function update(st) {
+  const d = st.download, e = st.embed, l = st.layout;
+  setStatus("st-download",
+    d.running
+      ? `${d.message || "…"}\n${((d.total_bytes||0)/1048576).toFixed(1)} MB total, ${d.downloaded_count||0} new`
+      : (d.message ? `done: ${d.message}` : "idle"),
+    d.error);
+  setStatus("st-embed",
+    e.pending > 0 ? `${e.message} (${e.pending} queued)` :
+    e.embedded > 0 ? `${e.embedded} embedded${e.failed ? `, ${e.failed} failed` : ""}` : "idle",
+    e.failed > 0 && e.embedded === 0);
+  setStatus("st-layout", l.running ? (l.message || "fitting…") : (l.message || "idle"));
+  $("btn-download").disabled = d.running;
+
+  const osig = JSON.stringify(st.oauth);
+  if (osig !== lastOauthSig) { renderOauth(st.oauth); lastOauthSig = osig; }
+
+  const newLayout = l.fits !== lastFits;
+  const changed = st.sounds.length !== sounds.length ||
+    st.sounds.filter(s => s.has_embedding).length !== sounds.filter(s => s.has_embedding).length ||
+    newLayout;
+  if (changed) applyState(st, newLayout && lastFits >= 0);
+  lastFits = l.fits;
 }
+
+async function pollNow() {
+  try { update(await (await fetch("/api/state")).json()); } catch (e) {}
+}
+async function poll() { await pollNow(); setTimeout(poll, 1200); }
 
 async function post(url, body) {
   const r = await fetch(url, { method: "POST",
@@ -208,8 +261,7 @@ async function post(url, body) {
     body: body ? JSON.stringify(body) : undefined });
   if (!r.ok) {
     const d = await r.json().catch(() => ({}));
-    $("status").classList.add("error");
-    $("status").textContent = d.detail || `error ${r.status}`;
+    setStatus("st-download", d.detail || `error ${r.status}`, true);
     throw new Error(d.detail);
   }
   return r.json();
@@ -241,8 +293,8 @@ function renderClasses() {
       const d = await r.json();
       classes = classes.filter(x => x !== c);
       selected.clear();
-      $("status").textContent = `deleted ${d.deleted} sounds of class "${c}"`;
-      refresh();
+      setStatus("st-layout", `deleted ${d.deleted} sounds of class "${c}"`);
+      pollNow();
     };
     row.append(sw, name, count, del);
     el.appendChild(row);
@@ -250,11 +302,10 @@ function renderClasses() {
 }
 
 async function assignLabel(label) {
-  if (!selected.size) { $("status").textContent = "select some sounds first"; return; }
+  if (!selected.size) { $("selinfo").textContent = "select some sounds first"; return; }
   await post("/api/label", { ids: [...selected], label });
   for (const s of sounds) if (selected.has(s.id)) s.label = label;
   renderClasses(); draw();
-  if ($("autofit").checked && !jobWasRunning) post("/api/layout").catch(() => {});
 }
 
 $("btn-addclass").onclick = () => {
@@ -267,15 +318,27 @@ $("btn-addclass").onclick = () => {
 $("newclass").addEventListener("keydown", e => { if (e.key === "Enter") $("btn-addclass").click(); });
 $("btn-unlabel").onclick = () => assignLabel(null);
 
-// seed the two obvious classes
-classes.push("yes", "no");
+// ---- playback ----
+function playSound(s) {
+  stopAudio();
+  audio = new Audio(`/audio/${s.id}`);
+  audio.play();
+  $("nowplaying").textContent = "♪ " + s.name;
+  audio.onended = () => { $("nowplaying").textContent = ""; };
+}
+function stopAudio() {
+  if (audio) { audio.pause(); audio = null; }
+  $("nowplaying").textContent = "";
+}
+$("btn-stopaudio").onclick = stopAudio;
+window.addEventListener("keydown", e => { if (e.key === "Escape") stopAudio(); });
 
 // ---- buttons ----
 $("btn-download").onclick = () =>
   post("/api/download", { query: $("query").value, max_mb: +$("maxmb").value });
+$("btn-stop").onclick = () => post("/api/stop");
 $("btn-embed").onclick = () => post("/api/embed");
 $("btn-layout").onclick = () => post("/api/layout");
-$("btn-stop").onclick = () => post("/api/stop");
 
 // ---- canvas interaction ----
 let box = null, panning = null, spaceDown = false;
@@ -339,10 +402,8 @@ canvas.addEventListener("pointerup", e => {
     if (!e.shiftKey) selected.clear();
     if (s) {
       selected.has(s.id) && e.shiftKey ? selected.delete(s.id) : selected.add(s.id);
-      if (audio) audio.pause();
-      audio = new Audio(`/audio/${s.id}`);
-      audio.play();
-    }
+      playSound(s);
+    } else stopAudio();
   }
   $("selinfo").textContent = `${selected.size} selected`;
   draw();
@@ -358,7 +419,7 @@ canvas.addEventListener("wheel", e => {
 }, { passive: false });
 
 resize();
-refresh();
+renderClasses();
 poll();
 </script>
 </body>

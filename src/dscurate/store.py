@@ -50,15 +50,18 @@ class Store:
             self._conn.commit()
 
     def has_sound(self, sound_id: int) -> bool:
-        row = self._conn.execute("SELECT 1 FROM sounds WHERE id=?", (sound_id,)).fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM sounds WHERE id=?", (sound_id,)).fetchone()
         return row is not None
 
     def total_bytes(self) -> int:
-        row = self._conn.execute("SELECT COALESCE(SUM(bytes),0) AS b FROM sounds").fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(SUM(bytes),0) AS b FROM sounds").fetchone()
         return row["b"]
 
     def all_sounds(self) -> list[dict]:
-        rows = self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
             "SELECT id, name, username, license, url, duration, filepath, bytes, tags, label, "
             "x, y, embedding IS NOT NULL AS has_embedding FROM sounds ORDER BY id"
         ).fetchall()
@@ -71,7 +74,8 @@ class Store:
         return out
 
     def sounds_without_embedding(self) -> list[dict]:
-        rows = self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
             "SELECT id, filepath FROM sounds WHERE embedding IS NULL ORDER BY id"
         ).fetchall()
         return [dict(r) for r in rows]
@@ -87,7 +91,8 @@ class Store:
 
     def embeddings(self) -> tuple[list[int], np.ndarray]:
         """All sounds that have an embedding, as (ids, matrix)."""
-        rows = self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
             "SELECT id, embedding, emb_dim FROM sounds WHERE embedding IS NOT NULL ORDER BY id"
         ).fetchall()
         if not rows:
@@ -97,7 +102,8 @@ class Store:
         return ids, mat
 
     def labels_for(self, ids: list[int]) -> list[str | None]:
-        rows = self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
             f"SELECT id, label FROM sounds WHERE id IN ({','.join('?' * len(ids))})", ids
         ).fetchall()
         by_id = {r["id"]: r["label"] for r in rows}
@@ -119,13 +125,15 @@ class Store:
             self._conn.commit()
 
     def filepaths_for_label(self, label: str) -> list[tuple[int, str]]:
-        rows = self._conn.execute(
+        with self._lock:
+            rows = self._conn.execute(
             "SELECT id, filepath FROM sounds WHERE label=?", (label,)
         ).fetchall()
         return [(r["id"], r["filepath"]) for r in rows]
 
     def filepath(self, sound_id: int) -> str | None:
-        row = self._conn.execute("SELECT filepath FROM sounds WHERE id=?", (sound_id,)).fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT filepath FROM sounds WHERE id=?", (sound_id,)).fetchone()
         return row["filepath"] if row else None
 
     def delete_sounds(self, ids: list[int]):

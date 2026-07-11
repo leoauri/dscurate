@@ -1,18 +1,26 @@
-"""FastAPI server: JSON API + static frontend for iterative dataset curation."""
+"""FastAPI server: JSON API + static frontend for iterative dataset curation.
+
+Three things run concurrently:
+  * a user-triggered download job (Freesound originals via OAuth2),
+  * an embed worker that picks up each file the moment it lands,
+  * an auto-layout loop that refits UMAP whenever embeddings or labels change.
+"""
 
 import argparse
 import logging
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import embeddings, freesound, layout
+from . import freesound, layout
+from .embeddings import EmbedWorker
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -23,45 +31,59 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="dscurate")
 store: Store = None  # initialized in main()
+embed_worker: EmbedWorker = None
 
-# one background job at a time (download / embed / layout)
-_job_lock = threading.Lock()
-_job_thread: threading.Thread | None = None
-_stop_flag = threading.Event()
-job_status: dict = {"job": None, "running": False, "message": ""}
+# ---- download job (one at a time) ----
+_dl_thread: threading.Thread | None = None
+_dl_stop = threading.Event()
+download_status: dict = {"running": False, "message": ""}
+
+# ---- auto layout ----
+_layout_dirty = threading.Event()
+layout_status: dict = {"running": False, "message": "", "fits": 0}
 
 
-def _run_job(name: str, fn):
-    global _job_thread
-    with _job_lock:
-        if _job_thread is not None and _job_thread.is_alive():
-            raise HTTPException(409, f"a job is already running: {job_status['job']}")
-        _stop_flag.clear()
-        job_status.clear()
-        job_status.update(job=name, running=True, message="starting...", error=None)
+def mark_layout_dirty():
+    _layout_dirty.set()
 
-        def wrapper():
-            try:
-                fn()
-            except Exception as e:
-                log.exception("job %s failed", name)
-                job_status["error"] = str(e)
-                job_status["message"] = f"failed: {e}"
-            finally:
-                job_status["running"] = False
 
-        _job_thread = threading.Thread(target=wrapper, daemon=True)
-        _job_thread.start()
+def _auto_layout_loop():
+    while True:
+        _layout_dirty.wait()
+        time.sleep(2)  # debounce: let a burst of changes settle
+        _layout_dirty.clear()
+        layout_status["running"] = True
+        try:
+            layout.compute_layout(store, layout_status)
+            layout_status["fits"] += 1
+        except Exception as e:
+            log.exception("layout failed")
+            layout_status["message"] = f"layout failed: {e}"
+        finally:
+            layout_status["running"] = False
 
 
 class DownloadReq(BaseModel):
     query: str = "horn"
-    max_mb: float = 1024  # new audio to add, in MB
+    max_mb: float = 1024  # total dataset size budget, in MB
 
 
 class LabelReq(BaseModel):
     ids: list[int]
     label: str | None  # None clears the label
+
+
+class CodeReq(BaseModel):
+    code: str
+
+
+def _oauth_state() -> dict:
+    st = {"connected": freesound.oauth.connected, "authorize_url": None, "error": None}
+    try:
+        st["authorize_url"] = freesound.oauth.authorize_url()
+    except freesound.FreesoundError as e:
+        st["error"] = str(e)
+    return st
 
 
 @app.get("/api/state")
@@ -72,41 +94,60 @@ def get_state():
         "sounds": sounds,
         "classes": classes,
         "total_bytes": store.total_bytes(),
-        "job": job_status,
+        "download": download_status,
+        "embed": embed_worker.status,
+        "layout": layout_status,
+        "oauth": _oauth_state(),
     }
 
 
 @app.post("/api/download")
 def start_download(req: DownloadReq):
+    global _dl_thread
     try:
-        freesound.get_api_key()  # fail fast with a clear message
+        freesound.get_client_secret()
+        freesound.oauth.token()
     except freesound.FreesoundError as e:
         raise HTTPException(400, str(e))
-    max_bytes = int(req.max_mb * 1024 * 1024)
-    _run_job(
-        "download",
-        lambda: freesound.download_batch(
-            req.query, max_bytes, AUDIO_DIR, store, job_status, _stop_flag
-        ),
-    )
-    return {"ok": True}
+    if _dl_thread is not None and _dl_thread.is_alive():
+        raise HTTPException(409, "a download is already running")
+    _dl_stop.clear()
+    download_status.clear()
+    download_status.update(running=True, message="starting...", error=None)
 
+    def run():
+        try:
+            freesound.download_batch(
+                req.query, int(req.max_mb * 1024 * 1024), AUDIO_DIR, store,
+                download_status, _dl_stop, on_downloaded=embed_worker.enqueue,
+            )
+        except Exception as e:
+            log.exception("download failed")
+            download_status["error"] = str(e)
+            download_status["message"] = f"failed: {e}"
+        finally:
+            download_status["running"] = False
 
-@app.post("/api/embed")
-def start_embed():
-    _run_job("embed", lambda: embeddings.embed_missing(store, AUDIO_DIR, job_status, _stop_flag))
-    return {"ok": True}
-
-
-@app.post("/api/layout")
-def start_layout():
-    _run_job("layout", lambda: layout.compute_layout(store, job_status))
+    _dl_thread = threading.Thread(target=run, daemon=True)
+    _dl_thread.start()
     return {"ok": True}
 
 
 @app.post("/api/stop")
-def stop_job():
-    _stop_flag.set()
+def stop_download():
+    _dl_stop.set()
+    return {"ok": True}
+
+
+@app.post("/api/embed")
+def enqueue_missing():
+    n = embed_worker.enqueue_missing()
+    return {"ok": True, "enqueued": n}
+
+
+@app.post("/api/layout")
+def request_layout():
+    mark_layout_dirty()
     return {"ok": True}
 
 
@@ -115,6 +156,7 @@ def set_label(req: LabelReq):
     if not req.ids:
         raise HTTPException(400, "no ids given")
     store.set_labels(req.ids, req.label or None)
+    mark_layout_dirty()
     return {"ok": True}
 
 
@@ -124,7 +166,23 @@ def delete_class(label: str):
     for _, fp in items:
         (AUDIO_DIR / fp).unlink(missing_ok=True)
     store.delete_sounds([i for i, _ in items])
+    mark_layout_dirty()
     return {"ok": True, "deleted": len(items)}
+
+
+@app.get("/oauth/callback")
+def oauth_callback(code: str):
+    freesound.oauth.exchange_code(code)
+    return RedirectResponse("/")
+
+
+@app.post("/api/oauth/code")
+def oauth_code(req: CodeReq):
+    try:
+        freesound.oauth.exchange_code(req.code)
+    except freesound.FreesoundError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 
 @app.get("/audio/{sound_id}")
@@ -132,7 +190,7 @@ def get_audio(sound_id: int):
     fp = store.filepath(sound_id)
     if fp is None or not (AUDIO_DIR / fp).exists():
         raise HTTPException(404, "no such sound")
-    return FileResponse(AUDIO_DIR / fp, media_type="audio/mpeg")
+    return FileResponse(AUDIO_DIR / fp)
 
 
 @app.get("/")
@@ -144,7 +202,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def main():
-    global store, DATA_DIR, AUDIO_DIR
+    global store, embed_worker, DATA_DIR, AUDIO_DIR
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description="dscurate: iterative audio dataset curation")
     parser.add_argument("--port", type=int, default=8765)
@@ -156,6 +214,10 @@ def main():
     AUDIO_DIR = DATA_DIR / "audio"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(DATA_DIR / "dscurate.sqlite")
+
+    embed_worker = EmbedWorker(store, AUDIO_DIR, on_embedded=mark_layout_dirty)
+    embed_worker.enqueue_missing()
+    threading.Thread(target=_auto_layout_loop, daemon=True).start()
 
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{args.port}")).start()

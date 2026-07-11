@@ -81,28 +81,58 @@ class Embedder:
         return np.concatenate(parts)
 
 
-def embed_missing(store, audio_dir: Path, status: dict, stop_flag):
-    """Compute embeddings for every sound in the store that lacks one."""
-    todo = store.sounds_without_embedding()
-    status.update(total=len(todo), done=0)
-    if not todo:
-        status["message"] = "nothing to embed"
-        return 0
-    embedder = Embedder()
-    embedder.load(status)
-    status["message"] = f"embedding with {'+'.join(embedder.model_names)}"
-    n = 0
-    for item in todo:
-        if stop_flag.is_set():
-            status["message"] = "stopped by user"
-            break
-        path = audio_dir / item["filepath"]
-        try:
-            vec = embedder.embed(path)
-        except Exception:
-            log.exception("failed to embed sound %s", item["id"])
-            continue
-        store.set_embedding(item["id"], vec)
-        n += 1
-        status.update(done=n, message=f"embedded {n}/{len(todo)}")
-    return n
+class EmbedWorker:
+    """Daemon thread that embeds sounds as they are enqueued.
+
+    Downloads enqueue each sound id as soon as the file lands; on startup all
+    sounds without embeddings are enqueued. Models load lazily on the first
+    item so server startup stays fast.
+    """
+
+    def __init__(self, store, audio_dir: Path, on_embedded=None):
+        import queue
+        import threading
+
+        self.store = store
+        self.audio_dir = audio_dir
+        self.on_embedded = on_embedded
+        self.queue = queue.Queue()
+        self.status = {"pending": 0, "embedded": 0, "failed": 0, "message": "idle"}
+        self._embedder = Embedder()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def enqueue(self, sound_id: int):
+        self.queue.put(sound_id)
+        self.status["pending"] = self.queue.qsize()
+
+    def enqueue_missing(self) -> int:
+        todo = self.store.sounds_without_embedding()
+        for item in todo:
+            self.enqueue(item["id"])
+        return len(todo)
+
+    def _run(self):
+        while True:
+            sound_id = self.queue.get()
+            self.status["pending"] = self.queue.qsize()
+            fp = self.store.filepath(sound_id)
+            if fp is None:  # deleted while queued
+                continue
+            path = self.audio_dir / fp
+            if not path.exists():
+                continue
+            try:
+                if not self._embedder.model_names:
+                    self._embedder.load(self.status)
+                self.status["message"] = f"embedding {path.name}"
+                vec = self._embedder.embed(path)
+                self.store.set_embedding(sound_id, vec)
+                self.status["embedded"] += 1
+                if self.on_embedded is not None:
+                    self.on_embedded()
+            except Exception:
+                log.exception("failed to embed sound %s", sound_id)
+                self.status["failed"] += 1
+            self.status["pending"] = self.queue.qsize()
+            if self.queue.empty():
+                self.status["message"] = "idle"
