@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dscurate</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; display: flex; height: 100vh; font: 13px/1.4 system-ui, sans-serif;
+         background: #16181d; color: #d6d8de; }
+  #sidebar { width: 300px; flex: none; padding: 14px; overflow-y: auto;
+             background: #1d2026; border-right: 1px solid #2c3038; }
+  #main { flex: 1; position: relative; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  h1 { font-size: 16px; margin: 0 0 12px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+       color: #8a8f9a; margin: 18px 0 6px; }
+  label { display: block; margin: 6px 0 2px; color: #a9adb8; }
+  input[type=text], input[type=number] {
+    width: 100%; padding: 5px 7px; border: 1px solid #3a3f4a; border-radius: 5px;
+    background: #14161b; color: inherit; }
+  button { padding: 5px 10px; margin: 4px 4px 0 0; border: 1px solid #3a3f4a;
+           border-radius: 5px; background: #262a33; color: inherit; cursor: pointer; }
+  button:hover { background: #313644; }
+  button.primary { background: #2b4a8f; border-color: #3a5eb0; }
+  button.primary:hover { background: #35589f; }
+  button.danger { border-color: #7a3a3a; }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { margin-top: 10px; padding: 8px; border-radius: 5px; background: #14161b;
+            min-height: 3em; white-space: pre-wrap; color: #9fd49f; }
+  #status.error { color: #e08a8a; }
+  .classrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+  .classrow .name { flex: 1; cursor: pointer; padding: 2px 4px; border-radius: 4px; }
+  .classrow .name:hover { background: #2a2e38; }
+  .classrow .count { color: #8a8f9a; }
+  .classrow .del { padding: 1px 6px; margin: 0; font-size: 11px; }
+  #tooltip { position: absolute; pointer-events: none; background: #000c; color: #fff;
+             padding: 3px 7px; border-radius: 4px; font-size: 12px; display: none; z-index: 5; }
+  #selinfo { color: #e8c46a; }
+  small { color: #8a8f9a; }
+</style>
+</head>
+<body>
+<div id="sidebar">
+  <h1>dscurate</h1>
+
+  <h2>1 · Download from Freesound</h2>
+  <label>query (CC0 only)</label>
+  <input type="text" id="query" value="horn">
+  <label>max new audio (MB)</label>
+  <input type="number" id="maxmb" value="1024" min="1">
+  <button class="primary" id="btn-download">Download</button>
+
+  <h2>2 · Analyse</h2>
+  <button class="primary" id="btn-embed">Compute embeddings</button>
+  <button class="primary" id="btn-layout">Fit layout</button>
+  <label style="margin-top:8px"><input type="checkbox" id="autofit" checked>
+    refit layout after labeling</label>
+
+  <h2>Classes</h2>
+  <div id="classes"></div>
+  <div style="display:flex; gap:4px; margin-top:6px">
+    <input type="text" id="newclass" placeholder="new class name…">
+    <button id="btn-addclass">add</button>
+  </div>
+  <div style="margin-top:6px">
+    <span id="selinfo">0 selected</span>
+    <button id="btn-unlabel">clear label</button>
+  </div>
+  <small>drag = box-select · click point = play + select ·
+    click class name = assign to selection · wheel = zoom · right-drag / space-drag = pan</small>
+
+  <h2>Job</h2>
+  <div id="status">idle</div>
+  <button id="btn-stop">stop job</button>
+
+  <h2>Dataset</h2>
+  <div id="dsinfo"></div>
+</div>
+<div id="main">
+  <canvas id="canvas"></canvas>
+  <div id="tooltip"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+
+let sounds = [];            // from /api/state, with animated ax/ay coords
+let classes = [];           // class names ever seen this session (plus from server)
+let selected = new Set();
+let view = { x: 0, y: 0, k: 1 };   // pan/zoom: screen = (pt - xy) * k
+let jobWasRunning = false;
+let audio = null;
+
+const PALETTE = ["#e15759","#4e9af1","#59a14f","#edc948","#b07aa1","#f28e2b",
+                 "#76b7b2","#ff9da7","#9c755f","#bab0ac","#a0cbe8","#8cd17d"];
+const colorOf = label => label == null ? "#5a5f6a"
+      : PALETTE[Math.max(0, classes.indexOf(label)) % PALETTE.length];
+
+function resize() {
+  canvas.width = canvas.clientWidth * devicePixelRatio;
+  canvas.height = canvas.clientHeight * devicePixelRatio;
+  draw();
+}
+window.addEventListener("resize", resize);
+
+function toScreen(s) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, m = 40;
+  return [ (m + s.ax * (w - 2*m) - view.x) * view.k,
+           (m + s.ay * (h - 2*m) - view.y) * view.k ];
+}
+
+function draw() {
+  ctx.save();
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+  ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+  for (const s of sounds) {
+    if (s.ax == null) continue;
+    const [px, py] = toScreen(s);
+    ctx.beginPath();
+    ctx.arc(px, py, selected.has(s.id) ? 6 : 4, 0, 7);
+    ctx.fillStyle = colorOf(s.label);
+    ctx.globalAlpha = s.has_embedding ? 0.9 : 0.35;
+    ctx.fill();
+    if (selected.has(s.id)) {
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+  }
+  if (box) {
+    ctx.strokeStyle = "#e8c46a"; ctx.setLineDash([4,3]);
+    ctx.strokeRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+    ctx.setLineDash([]);
+  }
+  ctx.restore();
+}
+
+// ---- animation of layout changes ----
+let animFrom = null, animT0 = 0;
+function animateTo() {
+  animFrom = new Map(sounds.map(s => [s.id, [s.ax, s.ay]]));
+  animT0 = performance.now();
+  requestAnimationFrame(stepAnim);
+}
+function stepAnim(t) {
+  const u = Math.min(1, (t - animT0) / 600), e = u*u*(3-2*u);
+  for (const s of sounds) {
+    const from = animFrom.get(s.id);
+    if (s.x == null) { s.ax = s.ay = null; continue; }
+    if (!from || from[0] == null) { s.ax = s.x; s.ay = s.y; continue; }
+    s.ax = from[0] + (s.x - from[0]) * e;
+    s.ay = from[1] + (s.y - from[1]) * e;
+  }
+  draw();
+  if (u < 1) requestAnimationFrame(stepAnim);
+}
+
+// ---- state sync ----
+async function refresh(animate = false) {
+  const st = await (await fetch("/api/state")).json();
+  sounds = st.sounds.map(s => {
+    const old = sounds.find(o => o.id === s.id);
+    return { ...s, ax: old ? old.ax : s.x, ay: old ? old.ay : s.y };
+  });
+  for (const c of st.classes) if (!classes.includes(c)) classes.push(c);
+  renderClasses();
+  $("dsinfo").textContent =
+    `${sounds.length} sounds · ${(st.total_bytes/1048576).toFixed(1)} MB · ` +
+    `${sounds.filter(s => s.has_embedding).length} embedded`;
+  updateJob(st.job);
+  if (animate) animateTo(); else { for (const s of sounds) if (s.ax == null) { s.ax = s.x; s.ay = s.y; } draw(); }
+}
+
+function updateJob(job) {
+  const el = $("status");
+  el.classList.toggle("error", !!job.error);
+  if (job.running) {
+    let extra = "";
+    if (job.job === "download" && job.downloaded_bytes != null)
+      extra = `\n${(job.downloaded_bytes/1048576).toFixed(1)} MB, ${job.downloaded_count} files`;
+    if (job.job === "embed" && job.total) extra = `\n${job.done}/${job.total}`;
+    el.textContent = `${job.job}: ${job.message || "..."}${extra}`;
+  } else {
+    el.textContent = job.job ? `${job.job} finished: ${job.message || "done"}` : "idle";
+  }
+  for (const b of ["btn-download","btn-embed","btn-layout"])
+    $(b).disabled = job.running;
+  if (jobWasRunning && !job.running) refresh(job.job === "layout");
+  jobWasRunning = job.running;
+}
+
+async function poll() {
+  try {
+    const st = await (await fetch("/api/state")).json();
+    updateJob(st.job);
+    if (st.job.running && st.job.job === "download") {
+      // show points appearing as they arrive
+      if (st.sounds.length !== sounds.length) refresh();
+    }
+  } catch (e) {}
+  setTimeout(poll, 1200);
+}
+
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    $("status").classList.add("error");
+    $("status").textContent = d.detail || `error ${r.status}`;
+    throw new Error(d.detail);
+  }
+  return r.json();
+}
+
+// ---- classes UI ----
+function renderClasses() {
+  const counts = {};
+  for (const s of sounds) if (s.label) counts[s.label] = (counts[s.label] || 0) + 1;
+  const el = $("classes");
+  el.innerHTML = "";
+  for (const c of classes) {
+    const row = document.createElement("div");
+    row.className = "classrow";
+    const sw = document.createElement("div");
+    sw.className = "swatch"; sw.style.background = colorOf(c);
+    const name = document.createElement("span");
+    name.className = "name"; name.textContent = c;
+    name.title = "assign selection to this class";
+    name.onclick = () => assignLabel(c);
+    const count = document.createElement("span");
+    count.className = "count"; count.textContent = counts[c] || 0;
+    const del = document.createElement("button");
+    del.className = "del danger"; del.textContent = "delete";
+    del.title = "delete all sounds in this class (removes files!)";
+    del.onclick = async () => {
+      if (!confirm(`Delete all ${counts[c] || 0} sounds labeled "${c}"? This removes the audio files.`)) return;
+      const r = await fetch(`/api/class/${encodeURIComponent(c)}`, { method: "DELETE" });
+      const d = await r.json();
+      classes = classes.filter(x => x !== c);
+      selected.clear();
+      $("status").textContent = `deleted ${d.deleted} sounds of class "${c}"`;
+      refresh();
+    };
+    row.append(sw, name, count, del);
+    el.appendChild(row);
+  }
+}
+
+async function assignLabel(label) {
+  if (!selected.size) { $("status").textContent = "select some sounds first"; return; }
+  await post("/api/label", { ids: [...selected], label });
+  for (const s of sounds) if (selected.has(s.id)) s.label = label;
+  renderClasses(); draw();
+  if ($("autofit").checked && !jobWasRunning) post("/api/layout").catch(() => {});
+}
+
+$("btn-addclass").onclick = () => {
+  const name = $("newclass").value.trim();
+  if (!name) return;
+  if (!classes.includes(name)) { classes.push(name); renderClasses(); }
+  $("newclass").value = "";
+  if (selected.size) assignLabel(name);
+};
+$("newclass").addEventListener("keydown", e => { if (e.key === "Enter") $("btn-addclass").click(); });
+$("btn-unlabel").onclick = () => assignLabel(null);
+
+// seed the two obvious classes
+classes.push("yes", "no");
+
+// ---- buttons ----
+$("btn-download").onclick = () =>
+  post("/api/download", { query: $("query").value, max_mb: +$("maxmb").value });
+$("btn-embed").onclick = () => post("/api/embed");
+$("btn-layout").onclick = () => post("/api/layout");
+$("btn-stop").onclick = () => post("/api/stop");
+
+// ---- canvas interaction ----
+let box = null, panning = null, spaceDown = false;
+window.addEventListener("keydown", e => { if (e.code === "Space") spaceDown = true; });
+window.addEventListener("keyup", e => { if (e.code === "Space") spaceDown = false; });
+
+function hit(px, py) {
+  let best = null, bestD = 8 * 8;
+  for (const s of sounds) {
+    if (s.ax == null) continue;
+    const [sx, sy] = toScreen(s);
+    const d = (sx-px)**2 + (sy-py)**2;
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  return best;
+}
+
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);  // keep getting move/up outside the canvas
+  const px = e.offsetX, py = e.offsetY;
+  if (e.button === 2 || spaceDown) { panning = { px, py }; return; }
+  box = { x0: px, y0: py, x1: px, y1: py, moved: false };
+});
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("pointermove", e => {
+  const px = e.offsetX, py = e.offsetY;
+  if (panning) {
+    view.x -= (px - panning.px) / view.k;
+    view.y -= (py - panning.py) / view.k;
+    panning = { px, py };
+    draw(); return;
+  }
+  if (box) {
+    box.x1 = px; box.y1 = py;
+    if (Math.abs(box.x1-box.x0) + Math.abs(box.y1-box.y0) > 6) box.moved = true;
+    draw(); return;
+  }
+  const s = hit(px, py);
+  const tip = $("tooltip");
+  if (s) {
+    tip.style.display = "block";
+    tip.style.left = (px + 12) + "px"; tip.style.top = (py + 8) + "px";
+    tip.textContent = s.name + (s.label ? ` [${s.label}]` : "");
+  } else tip.style.display = "none";
+});
+canvas.addEventListener("pointerup", e => {
+  if (panning) { panning = null; return; }
+  if (!box) return;
+  const b = box; box = null;
+  if (b.moved) {
+    const [xa, xb] = [Math.min(b.x0,b.x1), Math.max(b.x0,b.x1)];
+    const [ya, yb] = [Math.min(b.y0,b.y1), Math.max(b.y0,b.y1)];
+    if (!e.shiftKey) selected.clear();
+    for (const s of sounds) {
+      if (s.ax == null) continue;
+      const [sx, sy] = toScreen(s);
+      if (sx >= xa && sx <= xb && sy >= ya && sy <= yb) selected.add(s.id);
+    }
+  } else {
+    const s = hit(b.x0, b.y0);
+    if (!e.shiftKey) selected.clear();
+    if (s) {
+      selected.has(s.id) && e.shiftKey ? selected.delete(s.id) : selected.add(s.id);
+      if (audio) audio.pause();
+      audio = new Audio(`/audio/${s.id}`);
+      audio.play();
+    }
+  }
+  $("selinfo").textContent = `${selected.size} selected`;
+  draw();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const f = Math.exp(-e.deltaY * 0.002);
+  const px = e.offsetX, py = e.offsetY;
+  view.x += px / view.k - px / (view.k * f);
+  view.y += py / view.k - py / (view.k * f);
+  view.k *= f;
+  draw();
+}, { passive: false });
+
+resize();
+refresh();
+poll();
+</script>
+</body>
+</html>
