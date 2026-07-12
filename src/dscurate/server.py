@@ -66,9 +66,11 @@ def _auto_layout_loop():
         layout_status["running"] = True
         try:
             if "labels" in kinds:
-                # instant feedback first; the slow refit follows
-                layout.apply_labels(store, layout_status)
+                # instant feedback first; the slow refit follows.
+                # predictions first: the label transform pulls unlabeled
+                # points toward their predicted class.
                 layout.update_predictions(store)
+                layout.apply_labels(store, layout_status)
                 layout_status["fits"] += 1
             if "base" in kinds:
                 time.sleep(1.7)  # let a download/embed burst settle

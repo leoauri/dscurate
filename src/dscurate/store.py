@@ -154,15 +154,18 @@ class Store:
             )
             self._conn.commit()
 
-    def base_coords(self) -> tuple[list[int], np.ndarray, list[str | None]]:
-        """All sounds with a base layout position: (ids, coords, labels)."""
+    def base_coords(self):
+        """All sounds with a base layout position:
+        (ids, coords, labels, pred_labels, pred_confs)."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, ux, uy, label FROM sounds WHERE ux IS NOT NULL ORDER BY id"
+                "SELECT id, ux, uy, label, pred_label, pred_conf FROM sounds "
+                "WHERE ux IS NOT NULL ORDER BY id"
             ).fetchall()
         ids = [r["id"] for r in rows]
         coords = np.array([[r["ux"], r["uy"]] for r in rows], dtype=np.float64).reshape(-1, 2)
-        return ids, coords, [r["label"] for r in rows]
+        return (ids, coords, [r["label"] for r in rows],
+                [r["pred_label"] for r in rows], [r["pred_conf"] for r in rows])
 
     def filepaths_for_label(self, label: str) -> list[tuple[int, str, bool]]:
         """(id, filepath, has_embedding) for every sound with this label."""

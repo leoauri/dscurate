@@ -12,8 +12,11 @@ aligning the result onto the previous layout — a UMAP embedding is only
 defined up to rotation/scale anyway.
 
 Stage 2 (apply_labels, instant, runs whenever labels change): labeled points
-contract toward their class centroid and class centroids push apart, giving
-immediate feedback while stage 1 recomputes in the background.
+contract toward their class centroid and class centroids push apart; unlabeled
+points are pulled toward their *predicted* class centroid, scaled by the
+classifier's confidence. This gives immediate feedback while stage 1
+recomputes in the background, and makes confidently-predicted sounds join
+their cluster instead of lingering in the middle of the map.
 
 We deliberately do NOT use UMAP's own target supervision: its categorical
 target can only reweight existing neighbor-graph edges, which measurably fails
@@ -30,6 +33,7 @@ INIT_SCALE = 10.0   # stored coords are ~[0,1]; UMAP layouts naturally span ~10s
 AUG_WEIGHT = 2.0    # weight of predicted-class-probability dims vs unit-norm latents
 CONTRACT = 0.35     # how far labeled points move toward their class centroid
 SEPARATE = 0.08     # how far each class centroid is pushed away from the others
+PRED_PULL = 1.0    # max pull of unlabeled points toward their predicted class
 
 
 def _class_probabilities(X: np.ndarray, labels: list[str | None]):
@@ -96,7 +100,7 @@ def compute_layout(store, status: dict | None = None) -> int:
     if P is not None:
         X = np.hstack([X, AUG_WEIGHT * P])
 
-    prev_ids, prev_coords, _ = store.base_coords()
+    prev_ids, prev_coords, *_ = store.base_coords()
     prev = {sid: prev_coords[i] for i, sid in enumerate(prev_ids)}
     shared = [i for i, sid in enumerate(ids) if sid in prev]
 
@@ -148,9 +152,13 @@ def compute_layout(store, status: dict | None = None) -> int:
 
 
 def apply_labels(store, status: dict | None = None) -> int:
-    """Stage 2: derive display coords from base coords + labels. Instant."""
+    """Stage 2: derive display coords from base coords + labels/predictions.
+    Instant. Labeled points contract fully toward their class centroid;
+    unlabeled points contract toward their *predicted* class centroid, scaled
+    by prediction confidence — so confident predictions join the cluster and
+    uncertain sounds stay between clusters."""
     status = status if status is not None else {}
-    ids, coords, labels = store.base_coords()
+    ids, coords, labels, pred_labels, pred_confs = store.base_coords()
     if not ids:
         return 0
     coords = coords.copy()
@@ -159,6 +167,7 @@ def apply_labels(store, status: dict | None = None) -> int:
     if classes:
         members = {c: [i for i, l in enumerate(labels) if l == c] for c in classes}
         centroids = {c: coords[m].mean(axis=0) for c, m in members.items()}
+        shifts = {}
         for c in classes:
             g = centroids[c]
             # push away from the other classes' centroids
@@ -166,11 +175,19 @@ def apply_labels(store, status: dict | None = None) -> int:
                 others = np.mean([centroids[o] for o in classes if o != c], axis=0)
                 d = g - others
                 n = np.linalg.norm(d)
-                shift = d / n * SEPARATE if n > 1e-9 else np.zeros(2)
+                shifts[c] = d / n * SEPARATE if n > 1e-9 else np.zeros(2)
             else:
-                shift = np.zeros(2)
+                shifts[c] = np.zeros(2)
             m = members[c]
-            coords[m] = coords[m] * (1 - CONTRACT) + g * CONTRACT + shift
+            coords[m] = coords[m] * (1 - CONTRACT) + g * CONTRACT + shifts[c]
+        for i, l in enumerate(labels):
+            if l is None and pred_labels[i] in centroids and pred_confs[i]:
+                # conf² keeps uncertain sounds between clusters while confident
+                # ones travel most of the way; PRED_PULL > CONTRACT because
+                # unlabeled points start far from the cluster, labeled inside it
+                w = PRED_PULL * pred_confs[i] ** 2
+                target = centroids[pred_labels[i]] + shifts[pred_labels[i]]
+                coords[i] = coords[i] * (1 - w) + target * w
 
     # keep everything in frame, uniformly
     lo, hi = coords.min(axis=0), coords.max(axis=0)
