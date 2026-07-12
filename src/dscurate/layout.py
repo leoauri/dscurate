@@ -30,7 +30,11 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 INIT_SCALE = 10.0   # stored coords are ~[0,1]; UMAP layouts naturally span ~10s
-AUG_WEIGHT = 2.0    # weight of predicted-class-probability dims vs unit-norm latents
+AUG_WEIGHT = 1.0    # weight of predicted-class-probability dims vs unit-norm latents.
+                    # MUST stay below ~1.25: above that, cosine similarity is dominated
+                    # by the probability dims once the classifier saturates, the knn
+                    # graph becomes purely intra-class, and each class collapses to a
+                    # single point (observed 2026-07-13 with 2.0 and ~340 labels).
 CONTRACT = 0.35     # how far labeled points move toward their class centroid
 SEPARATE = 0.08     # how far each class centroid is pushed away from the others
 PRED_PULL = 1.0    # max pull of unlabeled points toward their predicted class
