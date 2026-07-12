@@ -38,6 +38,7 @@
   .classrow .name { flex: 1; cursor: pointer; padding: 2px 4px; border-radius: 4px; }
   .classrow .name:hover { background: #2a2e38; }
   .classrow .count { color: #8a8f9a; }
+  .classrow .key { color: #8a8f9a; font-size: 11px; width: 10px; flex: none; text-align: right; }
   .classrow .del { padding: 1px 6px; margin: 0; font-size: 11px; }
   #tooltip { position: absolute; pointer-events: none; background: #000c; color: #fff;
              padding: 3px 7px; border-radius: 4px; font-size: 12px; display: none; z-index: 5; }
@@ -87,7 +88,7 @@
   <small>drag = box-select · click point = play + select ·
     click class name = assign to selection · two-finger scroll = pan ·
     pinch / ctrl+scroll = zoom · right-drag / space-drag = pan ·
-    f = fit all · Esc = stop sound<br>
+    f = fit all · Esc = stop sound · 1–9 = assign selection to class · 0 = clear label<br>
     &#9679; labeled · &#9670; unlabeled (tinted by prediction) · &#9675; deleted anchor</small>
 
   <h2>Dataset</h2>
@@ -312,9 +313,11 @@ function renderClasses() {
   for (const s of sounds) if (s.label) counts[s.label] = (counts[s.label] || 0) + 1;
   const el = $("classes");
   el.innerHTML = "";
-  for (const c of classes) {
+  classes.forEach((c, i) => {
     const row = document.createElement("div");
     row.className = "classrow";
+    const key = document.createElement("span");
+    key.className = "key"; key.textContent = i < 9 ? i + 1 : "";
     const sw = document.createElement("div");
     sw.className = "swatch"; sw.style.background = colorOf(c);
     const name = document.createElement("span");
@@ -335,9 +338,9 @@ function renderClasses() {
       setStatus("st-layout", `deleted files of ${d.deleted} sounds in class "${c}"`);
       pollNow();
     };
-    row.append(sw, name, count, del);
+    row.append(key, sw, name, count, del);
     el.appendChild(row);
-  }
+  });
 }
 
 async function assignLabel(label) {
@@ -517,7 +520,13 @@ function fitView() {
 }
 $("btn-fit").onclick = fitView;
 window.addEventListener("keydown", e => {
-  if (e.key === "f" && e.target.tagName !== "INPUT") fitView();
+  if (e.target.tagName === "INPUT" || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "f") fitView();
+  if (e.key >= "1" && e.key <= "9") {
+    const c = classes[+e.key - 1];
+    if (c) assignLabel(c);
+  }
+  if (e.key === "0") assignLabel(null);
 });
 
 resize();
