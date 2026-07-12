@@ -214,7 +214,9 @@ function applyState(st, animate) {
     (gone ? ` · ${gone} deleted (kept as anchors)` : "");
   if (animate) animateToTargets();
   else { for (const s of sounds) if (s.ax == null && s.x != null) { s.ax = s.x; s.ay = s.y; } draw(); }
+  if (!didInitialFit && sounds.some(s => s.ax != null)) { didInitialFit = true; fitView(); }
 }
+let didInitialFit = false;
 
 function setStatus(id, text, err) {
   const el = $(id);
