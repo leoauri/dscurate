@@ -192,8 +192,8 @@ def delete_class(label: str):
         (AUDIO_DIR / fp).unlink(missing_ok=True)
     store.mark_files_deleted([i for i, _, has_emb in items if has_emb])
     store.delete_sounds([i for i, _, has_emb in items if not has_emb])
-    mark_dirty("labels")
-    mark_dirty("base")
+    # no mark_dirty: embeddings and labels are unchanged, so the layout inputs
+    # are identical — a warm-started refit would only drift the map for nothing
     return {"ok": True, "deleted": len(items)}
 
 

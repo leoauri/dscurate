@@ -275,6 +275,7 @@ function update(st) {
   const newLayout = l.fits !== lastFits;
   const changed = st.sounds.length !== sounds.length ||
     st.sounds.filter(s => s.has_embedding).length !== sounds.filter(s => s.has_embedding).length ||
+    st.sounds.filter(s => s.file_deleted).length !== sounds.filter(s => s.file_deleted).length ||
     newLayout;
   if (changed) applyState(st, newLayout && lastFits >= 0);
   lastFits = l.fits;
