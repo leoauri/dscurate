@@ -351,9 +351,11 @@ $("btn-unlabel").onclick = () => assignLabel(null);
 function playSound(s) {
   stopAudio();
   audio = new Audio(`/audio/${s.id}`);
-  audio.play();
+  audio.play().catch(e => { $("nowplaying").textContent = `⚠ can't play: ${e.message}`; });
   $("nowplaying").textContent = "♪ " + s.name;
   audio.onended = () => { $("nowplaying").textContent = ""; };
+  audio.onerror = () =>
+    { $("nowplaying").textContent = `⚠ can't play ${s.name} (decode/load error)`; };
 }
 function stopAudio() {
   if (audio) { audio.pause(); audio = null; }

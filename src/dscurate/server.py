@@ -216,13 +216,33 @@ def oauth_code(req: CodeReq):
 BROWSER_OK = {".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac", ".opus", ".webm"}
 
 
-@functools.lru_cache(maxsize=16)
+# WAV encodings browsers reliably decode; 24/32-bit or >48kHz often fail silently
+WAV_OK_SUBTYPES = {"PCM_16", "PCM_U8"}
+WAV_MAX_SR = 48000
+
+
+def _wav_browser_ok(path: Path) -> bool:
+    import soundfile as sf
+
+    try:
+        info = sf.info(str(path))
+    except Exception:
+        return False
+    return info.subtype in WAV_OK_SUBTYPES and info.samplerate <= WAV_MAX_SR
+
+
+@functools.lru_cache(maxsize=4)  # transcoded ambiances can be tens of MB each
 def _transcode_wav(path_str: str) -> bytes:
     import io
 
     import soundfile as sf
 
     data, sr = sf.read(path_str)
+    if sr > WAV_MAX_SR:
+        from scipy.signal import resample_poly
+
+        data = resample_poly(data, WAV_MAX_SR, sr, axis=0)
+        sr = WAV_MAX_SR
     buf = io.BytesIO()
     sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
     return buf.getvalue()
@@ -234,7 +254,8 @@ def get_audio(sound_id: int):
     if fp is None or not (AUDIO_DIR / fp).exists():
         raise HTTPException(404, "no such sound")
     path = AUDIO_DIR / fp
-    if path.suffix.lower() in BROWSER_OK:
+    suffix = path.suffix.lower()
+    if suffix in BROWSER_OK and (suffix != ".wav" or _wav_browser_ok(path)):
         return FileResponse(path)
     try:
         wav = _transcode_wav(str(path))
