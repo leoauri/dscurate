@@ -177,8 +177,9 @@ def set_label(req: LabelReq):
     if not req.ids:
         raise HTTPException(400, "no ids given")
     store.set_labels(req.ids, req.label or None)
-    mark_dirty("labels")  # instant transform
-    mark_dirty("base")    # refit with the updated classifier
+    # only the instant transform: the base map is purely acoustic, so label
+    # edits never trigger a UMAP refit (refits ratchet class contraction)
+    mark_dirty("labels")
     return {"ok": True}
 
 

@@ -1,22 +1,23 @@
-"""2D layout in two stages: a supervised UMAP base map + a fast label transform.
+"""2D layout in two layers: an acoustic UMAP base map + a fast label transform.
 
-Stage 1 (compute_layout, slow, runs when embeddings OR labels change): UMAP of
-the latent vectors, augmented with predicted class probabilities — a logistic
-regression trained on the current labels scores every sound, and the scaled
-probability vector is appended to its latents. This moves *unlabeled* sounds
-toward the class they're predicted to belong to (uncertain ones sit between
-clusters), with an effect that strengthens as more labels accumulate. Refits
-stay visually stable by warm-starting from the previous base layout (new
-points initialize at their nearest already-placed neighbor) and Procrustes-
-aligning the result onto the previous layout — a UMAP embedding is only
-defined up to rotation/scale anyway.
+Stage 1 (compute_layout, slow, runs ONLY when embeddings change): UMAP of the
+latent vectors — purely acoustic, no label information. Supervision must not
+leak into this layer: augmenting the features with class probabilities made
+every warm-started refit contract the classes a little further (attractive
+within-class knn edges + warm start + Procrustes preserving only the global
+frame), ratcheting the map toward one point per class over tens of fits.
+Refits stay visually stable by warm-starting from the previous base layout
+(new points initialize at their nearest already-placed neighbor) and
+Procrustes-aligning the result onto the previous layout — a UMAP embedding is
+only defined up to rotation/scale anyway.
 
 Stage 2 (apply_labels, instant, runs whenever labels change): labeled points
 contract toward their class centroid and class centroids push apart; unlabeled
 points are pulled toward their *predicted* class centroid, scaled by the
-classifier's confidence. This gives immediate feedback while stage 1
-recomputes in the background, and makes confidently-predicted sounds join
-their cluster instead of lingering in the middle of the map.
+classifier's confidence (the classifier works on the full latents, not the 2D
+coords). ALL supervision lives in this layer. It re-derives display coords
+from base coords every run, so it cannot accumulate contraction, and it is
+deterministic and instant — label edits never touch the base map.
 
 We deliberately do NOT use UMAP's own target supervision: its categorical
 target can only reweight existing neighbor-graph edges, which measurably fails
@@ -30,11 +31,11 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 INIT_SCALE = 10.0   # stored coords are ~[0,1]; UMAP layouts naturally span ~10s
-AUG_WEIGHT = 1.0    # weight of predicted-class-probability dims vs unit-norm latents.
-                    # MUST stay below ~1.25: above that, cosine similarity is dominated
-                    # by the probability dims once the classifier saturates, the knn
-                    # graph becomes purely intra-class, and each class collapses to a
-                    # single point (observed 2026-07-13 with 2.0 and ~340 labels).
+AUG_WEIGHT = 0.0    # probability-augmentation of the base map is DISABLED: any
+                    # positive weight lets warm-started refits ratchet classes
+                    # tighter every fit (4x spread loss over ~60 fits at 1.0;
+                    # instant total collapse above ~1.25). Class separation is
+                    # stage 2's job.
 CONTRACT = 0.35     # how far labeled points move toward their class centroid
 SEPARATE = 0.08     # how far each class centroid is pushed away from the others
 PRED_PULL = 1.0    # max pull of unlabeled points toward their predicted class
@@ -101,7 +102,7 @@ def compute_layout(store, status: dict | None = None) -> int:
 
     cls, P = _class_probabilities(X, store.labels_for(ids))
     _store_predictions(store, ids, cls, P)
-    if P is not None:
+    if P is not None and AUG_WEIGHT > 0:
         X = np.hstack([X, AUG_WEIGHT * P])
 
     prev_ids, prev_coords, *_ = store.base_coords()
