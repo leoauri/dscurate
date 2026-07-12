@@ -22,7 +22,10 @@ CREATE TABLE IF NOT EXISTS sounds (
     embedding BLOB,                  -- float32 vector, NULL until computed
     emb_dim INTEGER,
     ux REAL, uy REAL,                -- base 2d layout (UMAP, label-independent)
-    x REAL, y REAL                   -- display coords (base + label transform)
+    x REAL, y REAL,                  -- display coords (base + label transform)
+    file_deleted INTEGER NOT NULL DEFAULT 0,  -- audio gone, row kept as training anchor
+    pred_label TEXT,                 -- classifier prediction (NULL if <2 trainable classes)
+    pred_conf REAL                   -- prediction confidence, normalized to [0,1]
 );
 """
 
@@ -30,6 +33,9 @@ MIGRATIONS = [
     "ALTER TABLE sounds ADD COLUMN ux REAL",
     "ALTER TABLE sounds ADD COLUMN uy REAL",
     "UPDATE sounds SET ux=x, uy=y WHERE ux IS NULL AND x IS NOT NULL",
+    "ALTER TABLE sounds ADD COLUMN file_deleted INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sounds ADD COLUMN pred_label TEXT",
+    "ALTER TABLE sounds ADD COLUMN pred_conf REAL",
 ]
 
 
@@ -68,27 +74,31 @@ class Store:
 
     def total_bytes(self) -> int:
         with self._lock:
-            row = self._conn.execute("SELECT COALESCE(SUM(bytes),0) AS b FROM sounds").fetchone()
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(bytes),0) AS b FROM sounds WHERE file_deleted=0"
+            ).fetchone()
         return row["b"]
 
     def all_sounds(self) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
             "SELECT id, name, username, license, url, duration, filepath, bytes, tags, label, "
-            "x, y, embedding IS NOT NULL AS has_embedding FROM sounds ORDER BY id"
+            "x, y, file_deleted, pred_label, pred_conf, "
+            "embedding IS NOT NULL AS has_embedding FROM sounds ORDER BY id"
         ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
             d["tags"] = json.loads(d["tags"]) if d["tags"] else []
             d["has_embedding"] = bool(d["has_embedding"])
+            d["file_deleted"] = bool(d["file_deleted"])
             out.append(d)
         return out
 
     def sounds_without_embedding(self) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
-            "SELECT id, filepath FROM sounds WHERE embedding IS NULL ORDER BY id"
+            "SELECT id, filepath FROM sounds WHERE embedding IS NULL AND file_deleted=0 ORDER BY id"
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -154,12 +164,29 @@ class Store:
         coords = np.array([[r["ux"], r["uy"]] for r in rows], dtype=np.float64).reshape(-1, 2)
         return ids, coords, [r["label"] for r in rows]
 
-    def filepaths_for_label(self, label: str) -> list[tuple[int, str]]:
+    def filepaths_for_label(self, label: str) -> list[tuple[int, str, bool]]:
+        """(id, filepath, has_embedding) for every sound with this label."""
         with self._lock:
             rows = self._conn.execute(
-            "SELECT id, filepath FROM sounds WHERE label=?", (label,)
+            "SELECT id, filepath, embedding IS NOT NULL AS has_emb FROM sounds "
+            "WHERE label=? AND file_deleted=0", (label,)
         ).fetchall()
-        return [(r["id"], r["filepath"]) for r in rows]
+        return [(r["id"], r["filepath"], bool(r["has_emb"])) for r in rows]
+
+    def mark_files_deleted(self, ids: list[int]):
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE sounds SET file_deleted=1 WHERE id=?", [(i,) for i in ids]
+            )
+            self._conn.commit()
+
+    def set_predictions(self, ids: list[int], preds: list[tuple[str | None, float | None]]):
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE sounds SET pred_label=?, pred_conf=? WHERE id=?",
+                [(p, c, i) for i, (p, c) in zip(ids, preds)],
+            )
+            self._conn.commit()
 
     def filepath(self, sound_id: int) -> str | None:
         with self._lock:

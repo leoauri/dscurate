@@ -86,7 +86,8 @@
   <small>drag = box-select · click point = play + select ·
     click class name = assign to selection · two-finger scroll = pan ·
     pinch / ctrl+scroll = zoom · right-drag / space-drag = pan ·
-    f = fit all · Esc = stop sound</small>
+    f = fit all · Esc = stop sound<br>
+    &#9679; labeled · &#9670; unlabeled (tinted by prediction) · &#9675; deleted anchor</small>
 
   <h2>Dataset</h2>
   <div id="dsinfo"></div>
@@ -113,6 +114,12 @@ const PALETTE = ["#e15759","#4e9af1","#59a14f","#edc948","#b07aa1","#f28e2b",
 const colorOf = label => label == null ? "#5a5f6a"
       : PALETTE[Math.max(0, classes.indexOf(label)) % PALETTE.length];
 
+function mixColor(hexA, hexB, t) {   // t=0 → hexA, t=1 → hexB
+  const a = parseInt(hexA.slice(1), 16), b = parseInt(hexB.slice(1), 16);
+  const ch = sh => Math.round((a >> sh & 255) * (1 - t) + (b >> sh & 255) * t);
+  return `rgb(${ch(16)},${ch(8)},${ch(0)})`;
+}
+
 function resize() {
   canvas.width = canvas.clientWidth * devicePixelRatio;
   canvas.height = canvas.clientHeight * devicePixelRatio;
@@ -133,12 +140,29 @@ function draw() {
   for (const s of sounds) {
     if (s.ax == null) continue;
     const [px, py] = toScreen(s);
+    const r = selected.has(s.id) ? 7 : 5;
     ctx.beginPath();
-    ctx.arc(px, py, selected.has(s.id) ? 6 : 4, 0, 7);
-    ctx.fillStyle = colorOf(s.label);
-    ctx.globalAlpha = s.has_embedding ? 0.9 : 0.35;
-    ctx.fill();
+    if (s.label || s.file_deleted) {          // labeled: circle
+      ctx.arc(px, py, r, 0, 7);
+    } else {                                  // unlabeled: diamond (scaled to match area)
+      const d = r * 1.25;
+      ctx.moveTo(px, py - d); ctx.lineTo(px + d, py);
+      ctx.lineTo(px, py + d); ctx.lineTo(px - d, py); ctx.closePath();
+    }
+    if (s.file_deleted) {
+      // file gone, kept as a training anchor: hollow ring in its class color
+      ctx.globalAlpha = 0.55;
+      ctx.strokeStyle = colorOf(s.label); ctx.lineWidth = 1.2; ctx.stroke();
+    } else {
+      let col = colorOf(s.label);
+      if (!s.label && s.pred_label)   // tint unlabeled by prediction, faded by confidence
+        col = mixColor("#5a5f6a", colorOf(s.pred_label), 0.15 + 0.85 * (s.pred_conf || 0));
+      ctx.fillStyle = col;
+      ctx.globalAlpha = s.has_embedding ? 0.9 : 0.35;
+      ctx.fill();
+    }
     if (selected.has(s.id)) {
+      ctx.globalAlpha = 1;
       ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
     }
   }
@@ -182,9 +206,11 @@ function applyState(st, animate) {
   const sig = classes.join("|") + "::" + sounds.map(s => s.label).join(",");
   if (sig !== lastClassSig) { renderClasses(); lastClassSig = sig; }
   $("selinfo").textContent = `${selected.size} selected`;
+  const gone = sounds.filter(s => s.file_deleted).length;
   $("dsinfo").textContent =
-    `${sounds.length} sounds · ${(st.total_bytes/1048576).toFixed(1)} MB · ` +
-    `${sounds.filter(s => s.has_embedding).length} embedded`;
+    `${sounds.length - gone} sounds · ${(st.total_bytes/1048576).toFixed(1)} MB · ` +
+    `${sounds.filter(s => s.has_embedding).length} embedded` +
+    (gone ? ` · ${gone} deleted (kept as anchors)` : "");
   if (animate) animateToTargets();
   else { for (const s of sounds) if (s.ax == null && s.x != null) { s.ax = s.x; s.ay = s.y; } draw(); }
 }
@@ -289,14 +315,14 @@ function renderClasses() {
     count.className = "count"; count.textContent = counts[c] || 0;
     const del = document.createElement("button");
     del.className = "del danger"; del.textContent = "delete";
-    del.title = "delete all sounds in this class (removes files!)";
+    del.title = "delete this class's audio files (keeps class + embeddings for prediction)";
     del.onclick = async () => {
-      if (!confirm(`Delete all ${counts[c] || 0} sounds labeled "${c}"? This removes the audio files.`)) return;
+      if (!confirm(`Delete the audio files of all ${counts[c] || 0} sounds labeled "${c}"?\n` +
+                   `The class and its embeddings are kept, so new downloads can still be predicted as "${c}".`)) return;
       const r = await fetch(`/api/class/${encodeURIComponent(c)}`, { method: "DELETE" });
       const d = await r.json();
-      classes = classes.filter(x => x !== c);
       selected.clear();
-      setStatus("st-layout", `deleted ${d.deleted} sounds of class "${c}"`);
+      setStatus("st-layout", `deleted files of ${d.deleted} sounds in class "${c}"`);
       pollNow();
     };
     row.append(sw, name, count, del);
@@ -384,7 +410,10 @@ canvas.addEventListener("pointermove", e => {
   if (s) {
     tip.style.display = "block";
     tip.style.left = (px + 12) + "px"; tip.style.top = (py + 8) + "px";
-    tip.textContent = s.name + (s.label ? ` [${s.label}]` : "");
+    tip.textContent = s.name
+      + (s.label ? ` [${s.label}]`
+         : s.pred_label ? ` [${s.pred_label}? ${Math.round((s.pred_conf || 0) * 100)}%]` : "")
+      + (s.file_deleted ? " (file deleted)" : "");
   } else tip.style.display = "none";
 });
 canvas.addEventListener("pointerup", e => {
@@ -405,7 +434,8 @@ canvas.addEventListener("pointerup", e => {
     if (!e.shiftKey) selected.clear();
     if (s) {
       selected.has(s.id) && e.shiftKey ? selected.delete(s.id) : selected.add(s.id);
-      playSound(s);
+      if (s.file_deleted) { stopAudio(); $("nowplaying").textContent = "(file deleted)"; }
+      else playSound(s);
     } else stopAudio();
   }
   $("selinfo").textContent = `${selected.size} selected`;

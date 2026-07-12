@@ -68,6 +68,7 @@ def _auto_layout_loop():
             if "labels" in kinds:
                 # instant feedback first; the slow refit follows
                 layout.apply_labels(store, layout_status)
+                layout.update_predictions(store)
                 layout_status["fits"] += 1
             if "base" in kinds:
                 time.sleep(1.7)  # let a download/embed burst settle
@@ -181,10 +182,14 @@ def set_label(req: LabelReq):
 
 @app.delete("/api/class/{label}")
 def delete_class(label: str):
+    """Delete the audio files of a class, but keep embedded sounds (with their
+    label + embedding) as training anchors so future downloads can still be
+    predicted into this class. Rows without an embedding are dropped entirely."""
     items = store.filepaths_for_label(label)
-    for _, fp in items:
+    for _, fp, _ in items:
         (AUDIO_DIR / fp).unlink(missing_ok=True)
-    store.delete_sounds([i for i, _ in items])
+    store.mark_files_deleted([i for i, _, has_emb in items if has_emb])
+    store.delete_sounds([i for i, _, has_emb in items if not has_emb])
     mark_dirty("labels")
     mark_dirty("base")
     return {"ok": True, "deleted": len(items)}

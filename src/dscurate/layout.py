@@ -32,23 +32,44 @@ CONTRACT = 0.35     # how far labeled points move toward their class centroid
 SEPARATE = 0.08     # how far each class centroid is pushed away from the others
 
 
-def _augmented_features(X: np.ndarray, labels: list[str | None]) -> np.ndarray:
-    """Append scaled class-probability dims when the labels can support it:
-    at least two classes with at least two examples each."""
+def _class_probabilities(X: np.ndarray, labels: list[str | None]):
+    """Predicted class probabilities for every sound, when the labels can
+    support a classifier: at least two classes with at least two examples
+    each. Returns (classes, P) or (None, None)."""
     counts: dict[str, int] = {}
     for l in labels:
         if l is not None:
             counts[l] = counts.get(l, 0) + 1
     classes = sorted(c for c, n in counts.items() if n >= 2)
     if len(classes) < 2:
-        return X
+        return None, None
     idx = [i for i, l in enumerate(labels) if l in classes]
     y = [classes.index(labels[i]) for i in idx]
     from sklearn.linear_model import LogisticRegression
 
     clf = LogisticRegression(max_iter=1000, C=10).fit(X[idx], y)
-    P = clf.predict_proba(X).astype(np.float32)
-    return np.hstack([X, AUG_WEIGHT * P])
+    return classes, clf.predict_proba(X).astype(np.float32)
+
+
+def _store_predictions(store, ids: list[int], classes, P) -> None:
+    """Persist per-sound predicted class + confidence. Confidence is the top
+    probability rescaled so chance level (1/k) maps to 0 and certainty to 1."""
+    if P is None:
+        store.set_predictions(ids, [(None, None)] * len(ids))
+        return
+    k = P.shape[1]
+    best = P.argmax(axis=1)
+    conf = (P.max(axis=1) - 1.0 / k) / (1.0 - 1.0 / k)
+    store.set_predictions(ids, [(classes[b], float(c)) for b, c in zip(best, conf)])
+
+
+def update_predictions(store, status: dict | None = None) -> None:
+    """Refresh stored predictions from the current labels. Fast (no UMAP)."""
+    ids, X = store.embeddings()
+    if not ids:
+        return
+    classes, P = _class_probabilities(X, store.labels_for(ids))
+    _store_predictions(store, ids, classes, P)
 
 
 def _procrustes(A: np.ndarray, B: np.ndarray, pts: np.ndarray) -> np.ndarray:
@@ -70,7 +91,10 @@ def compute_layout(store, status: dict | None = None) -> int:
         status["message"] = f"need at least 5 embedded sounds, have {len(ids)}"
         return 0
 
-    X = _augmented_features(X, store.labels_for(ids))
+    cls, P = _class_probabilities(X, store.labels_for(ids))
+    _store_predictions(store, ids, cls, P)
+    if P is not None:
+        X = np.hstack([X, AUG_WEIGHT * P])
 
     prev_ids, prev_coords, _ = store.base_coords()
     prev = {sid: prev_coords[i] for i, sid in enumerate(prev_ids)}
