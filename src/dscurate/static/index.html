@@ -466,7 +466,9 @@ function zoomAt(px, py, f) {
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
   if (e.ctrlKey) {
-    // mac trackpad pinch arrives as ctrl+wheel (also plain ctrl+scroll)
+    // mac trackpad pinch arrives as ctrl+wheel (also plain ctrl+scroll);
+    // any horizontal component still pans
+    view.x += e.deltaX / view.k;
     zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * 0.01));
   } else {
     // two-finger scroll pans
@@ -476,16 +478,24 @@ canvas.addEventListener("wheel", e => {
   }
 }, { passive: false });
 
-// Safari reports pinch via gesture events instead of ctrl+wheel
-let gestureScale = 1;
-canvas.addEventListener("gesturestart", e => { e.preventDefault(); gestureScale = e.scale; });
+// Safari reports pinch via gesture events instead of ctrl+wheel. The gesture
+// centroid moves too, so apply its translation as a pan — zoom and scroll
+// happen together in one gesture.
+let gesture = null;
+canvas.addEventListener("gesturestart", e => {
+  e.preventDefault();
+  gesture = { scale: e.scale, x: e.clientX, y: e.clientY };
+});
 canvas.addEventListener("gesturechange", e => {
   e.preventDefault();
+  if (!gesture) return;
+  view.x -= (e.clientX - gesture.x) / view.k;
+  view.y -= (e.clientY - gesture.y) / view.k;
   const r = canvas.getBoundingClientRect();
-  zoomAt(e.clientX - r.left, e.clientY - r.top, e.scale / gestureScale);
-  gestureScale = e.scale;
+  zoomAt(e.clientX - r.left, e.clientY - r.top, e.scale / gesture.scale);
+  gesture = { scale: e.scale, x: e.clientX, y: e.clientY };
 });
-canvas.addEventListener("gestureend", e => e.preventDefault());
+canvas.addEventListener("gestureend", e => { e.preventDefault(); gesture = null; });
 
 function fitView() {
   const pts = sounds.filter(s => s.ax != null);
