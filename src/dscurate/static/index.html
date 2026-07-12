@@ -62,6 +62,7 @@
   <button id="btn-stop">stop download</button>
 
   <h2>Pipeline</h2>
+  <div class="statusline err" id="st-conn" style="display:none">&#9888; server unreachable — retrying…</div>
   <div class="statusline" id="st-download"><span class="tag">download</span> idle</div>
   <div class="statusline" id="st-embed"><span class="tag">embed</span> idle</div>
   <div class="statusline" id="st-layout"><span class="tag">layout</span> idle</div>
@@ -280,7 +281,13 @@ function update(st) {
 }
 
 async function pollNow() {
-  try { update(await (await fetch("/api/state")).json()); } catch (e) {}
+  try {
+    const r = await fetch("/api/state", { signal: AbortSignal.timeout(5000) });
+    update(await r.json());
+    $("st-conn").style.display = "none";
+  } catch (e) {
+    $("st-conn").style.display = "block";
+  }
 }
 async function poll() { await pollNow(); setTimeout(poll, 1200); }
 
@@ -350,12 +357,17 @@ $("btn-unlabel").onclick = () => assignLabel(null);
 // ---- playback ----
 function playSound(s) {
   stopAudio();
-  audio = new Audio(`/audio/${s.id}`);
-  audio.play().catch(e => { $("nowplaying").textContent = `⚠ can't play: ${e.message}`; });
+  const a = new Audio(`/audio/${s.id}`);   // guard handlers: stopAudio() rejects the
+  audio = a;                               // old play() promise with AbortError
+  a.play().catch(e => {
+    if (audio === a && e.name !== "AbortError")
+      $("nowplaying").textContent = `⚠ can't play: ${e.message}`;
+  });
   $("nowplaying").textContent = "♪ " + s.name;
-  audio.onended = () => { $("nowplaying").textContent = ""; };
-  audio.onerror = () =>
-    { $("nowplaying").textContent = `⚠ can't play ${s.name} (decode/load error)`; };
+  a.onended = () => { if (audio === a) $("nowplaying").textContent = ""; };
+  a.onerror = () => {
+    if (audio === a) $("nowplaying").textContent = `⚠ can't play ${s.name} (decode/load error)`;
+  };
 }
 function stopAudio() {
   if (audio) { audio.pause(); audio = null; }

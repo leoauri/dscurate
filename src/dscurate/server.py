@@ -16,7 +16,7 @@ import webbrowser
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -249,7 +249,7 @@ def _transcode_wav(path_str: str) -> bytes:
 
 
 @app.get("/audio/{sound_id}")
-def get_audio(sound_id: int):
+def get_audio(sound_id: int, request: Request):
     fp = store.filepath(sound_id)
     if fp is None or not (AUDIO_DIR / fp).exists():
         raise HTTPException(404, "no such sound")
@@ -262,7 +262,18 @@ def get_audio(sound_id: int):
     except Exception as e:
         log.exception("transcode failed for %s", path)
         raise HTTPException(500, f"cannot decode {path.suffix} file: {e}")
-    return Response(content=wav, media_type="audio/wav")
+    # honor Range requests: Safari refuses media from non-range-capable endpoints
+    headers = {"Accept-Ranges": "bytes"}
+    m = re.match(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
+    if m and (m.group(1) or m.group(2)):
+        start = int(m.group(1) or 0)
+        end = min(int(m.group(2)) if m.group(2) else len(wav) - 1, len(wav) - 1)
+        if start > end:
+            raise HTTPException(416, "invalid range")
+        headers["Content-Range"] = f"bytes {start}-{end}/{len(wav)}"
+        return Response(wav[start:end + 1], status_code=206,
+                        media_type="audio/wav", headers=headers)
+    return Response(content=wav, media_type="audio/wav", headers=headers)
 
 
 @app.get("/")
