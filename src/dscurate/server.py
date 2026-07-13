@@ -7,7 +7,6 @@ Three things run concurrently:
 """
 
 import argparse
-import functools
 import logging
 import re
 import threading
@@ -16,8 +15,8 @@ import webbrowser
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -29,6 +28,7 @@ log = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 AUDIO_DIR = DATA_DIR / "audio"
+PLAY_DIR = DATA_DIR / "play"
 STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="dscurate")
@@ -189,8 +189,9 @@ def delete_class(label: str):
     label + embedding) as training anchors so future downloads can still be
     predicted into this class. Rows without an embedding are dropped entirely."""
     items = store.filepaths_for_label(label)
-    for _, fp, _ in items:
+    for sid, fp, _ in items:
         (AUDIO_DIR / fp).unlink(missing_ok=True)
+        (PLAY_DIR / f"{sid}.mp3").unlink(missing_ok=True)
     store.mark_files_deleted([i for i, _, has_emb in items if has_emb])
     store.delete_sounds([i for i, _, has_emb in items if not has_emb])
     # no mark_dirty: embeddings and labels are unchanged, so the layout inputs
@@ -221,6 +222,12 @@ BROWSER_OK = {".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac", ".opus", 
 WAV_OK_SUBTYPES = {"PCM_16", "PCM_U8"}
 WAV_MAX_SR = 48000
 
+# playback goes through a disk-cached mono mp3: originals (multi-MB flac/wav)
+# saturate slow tunnels and starve the /api/state poll
+PLAY_SR = 32000
+PLAY_MAX_BYTES = 1_500_000  # originals at most this big are served as-is
+_play_lock = threading.Lock()
+
 
 def _wav_browser_ok(path: Path) -> bool:
     import soundfile as sf
@@ -232,49 +239,38 @@ def _wav_browser_ok(path: Path) -> bool:
     return info.subtype in WAV_OK_SUBTYPES and info.samplerate <= WAV_MAX_SR
 
 
-@functools.lru_cache(maxsize=4)  # transcoded ambiances can be tens of MB each
-def _transcode_wav(path_str: str) -> bytes:
-    import io
+def _play_file(sound_id: int, src: Path) -> Path:
+    """Return a cached low-bitrate mono mp3 of src, transcoding on first use."""
+    dest = PLAY_DIR / f"{sound_id}.mp3"
+    with _play_lock:  # serialize: concurrent decodes of big files spike memory
+        if dest.exists():
+            return dest
+        import librosa
+        import soundfile as sf
 
-    import soundfile as sf
-
-    data, sr = sf.read(path_str)
-    if sr > WAV_MAX_SR:
-        from scipy.signal import resample_poly
-
-        data = resample_poly(data, WAV_MAX_SR, sr, axis=0)
-        sr = WAV_MAX_SR
-    buf = io.BytesIO()
-    sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
-    return buf.getvalue()
+        audio, _ = librosa.load(str(src), sr=PLAY_SR, mono=True)
+        PLAY_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp.mp3")
+        sf.write(tmp, audio, PLAY_SR, format="MP3")
+        tmp.rename(dest)
+    return dest
 
 
 @app.get("/audio/{sound_id}")
-def get_audio(sound_id: int, request: Request):
+def get_audio(sound_id: int):
     fp = store.filepath(sound_id)
     if fp is None or not (AUDIO_DIR / fp).exists():
         raise HTTPException(404, "no such sound")
     path = AUDIO_DIR / fp
     suffix = path.suffix.lower()
-    if suffix in BROWSER_OK and (suffix != ".wav" or _wav_browser_ok(path)):
+    if (path.stat().st_size <= PLAY_MAX_BYTES and suffix in BROWSER_OK
+            and (suffix != ".wav" or _wav_browser_ok(path))):
         return FileResponse(path)
     try:
-        wav = _transcode_wav(str(path))
+        return FileResponse(_play_file(sound_id, path), media_type="audio/mpeg")
     except Exception as e:
         log.exception("transcode failed for %s", path)
         raise HTTPException(500, f"cannot decode {path.suffix} file: {e}")
-    # honor Range requests: Safari refuses media from non-range-capable endpoints
-    headers = {"Accept-Ranges": "bytes"}
-    m = re.match(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
-    if m and (m.group(1) or m.group(2)):
-        start = int(m.group(1) or 0)
-        end = min(int(m.group(2)) if m.group(2) else len(wav) - 1, len(wav) - 1)
-        if start > end:
-            raise HTTPException(416, "invalid range")
-        headers["Content-Range"] = f"bytes {start}-{end}/{len(wav)}"
-        return Response(wav[start:end + 1], status_code=206,
-                        media_type="audio/wav", headers=headers)
-    return Response(content=wav, media_type="audio/wav", headers=headers)
 
 
 @app.get("/")
@@ -286,7 +282,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def main():
-    global store, embed_worker, DATA_DIR, AUDIO_DIR
+    global store, embed_worker, DATA_DIR, AUDIO_DIR, PLAY_DIR
     logging.basicConfig(level=logging.INFO)
     # the frontend polls /api/state every ~1s; keep that out of the access log
     logging.getLogger("uvicorn.access").addFilter(
@@ -302,6 +298,7 @@ def main():
 
     DATA_DIR = args.data_dir
     AUDIO_DIR = DATA_DIR / "audio"
+    PLAY_DIR = DATA_DIR / "play"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(DATA_DIR / "dscurate.sqlite")
 

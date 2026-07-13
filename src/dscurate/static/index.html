@@ -205,6 +205,7 @@ function applyState(st, animate) {
     const o = old.get(s.id);
     return { ...s, ax: o ? o.ax : s.x, ay: o ? o.ay : s.y };
   });
+  for (const s of sounds) if (pendingLabels.has(s.id)) s.label = pendingLabels.get(s.id);
   for (const id of [...selected]) if (!sounds.some(s => s.id === id)) selected.delete(id);
   for (const c of st.classes) if (!classes.includes(c)) classes.push(c);
   const sig = classes.join("|") + "::" + sounds.map(s => s.label).join(",");
@@ -349,11 +350,24 @@ function renderClasses() {
   });
 }
 
+// optimistic labels: applied locally before the POST resolves, and re-applied
+// over poll responses that raced past the in-flight request (slow tunnels).
+const pendingLabels = new Map();  // id -> label while its POST is in flight
 async function assignLabel(label) {
   if (!selected.size) { $("selinfo").textContent = "select some sounds first"; return; }
-  await post("/api/label", { ids: [...selected], label });
-  for (const s of sounds) if (selected.has(s.id)) s.label = label;
+  const ids = [...selected];  // snapshot: selection may change before the POST lands
+  for (const id of ids) pendingLabels.set(id, label);
+  for (const s of sounds) if (pendingLabels.has(s.id)) s.label = pendingLabels.get(s.id);
   renderClasses(); draw();
+  try {
+    await post("/api/label", { ids, label });
+  } catch (e) {
+    const r = await fetch("/api/state");  // resync: our local paint was wrong
+    for (const id of ids) pendingLabels.delete(id);
+    applyState(await r.json(), false);
+    return;
+  }
+  for (const id of ids) if (pendingLabels.get(id) === label) pendingLabels.delete(id);
 }
 
 $("btn-addclass").onclick = () => {
@@ -375,7 +389,8 @@ function playSound(s) {
     if (audio === a && e.name !== "AbortError")
       $("nowplaying").textContent = `⚠ can't play: ${e.message}`;
   });
-  $("nowplaying").textContent = "♪ " + s.name;
+  $("nowplaying").textContent = "⏳ " + s.name;   // big files transcode on first play
+  a.onplaying = () => { if (audio === a) $("nowplaying").textContent = "♪ " + s.name; };
   a.onended = () => { if (audio === a) $("nowplaying").textContent = ""; };
   a.onerror = () => {
     if (audio === a) $("nowplaying").textContent = `⚠ can't play ${s.name} (decode/load error)`;
