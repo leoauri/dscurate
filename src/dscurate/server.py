@@ -81,6 +81,7 @@ def _auto_layout_loop():
             layout_status["message"] = f"layout failed: {e}"
         finally:
             layout_status["running"] = False
+            _precache_wake.set()  # predictions may have changed; re-prioritize
 
 
 class DownloadReq(BaseModel):
@@ -239,6 +240,12 @@ def _wav_browser_ok(path: Path) -> bool:
     return info.subtype in WAV_OK_SUBTYPES and info.samplerate <= WAV_MAX_SR
 
 
+def _served_as_is(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    return (path.stat().st_size <= PLAY_MAX_BYTES and suffix in BROWSER_OK
+            and (suffix != ".wav" or _wav_browser_ok(path)))
+
+
 def _play_file(sound_id: int, src: Path) -> Path:
     """Return a cached low-bitrate mono mp3 of src, transcoding on first use."""
     dest = PLAY_DIR / f"{sound_id}.mp3"
@@ -262,15 +269,45 @@ def get_audio(sound_id: int):
     if fp is None or not (AUDIO_DIR / fp).exists():
         raise HTTPException(404, "no such sound")
     path = AUDIO_DIR / fp
-    suffix = path.suffix.lower()
-    if (path.stat().st_size <= PLAY_MAX_BYTES and suffix in BROWSER_OK
-            and (suffix != ".wav" or _wav_browser_ok(path))):
+    if _served_as_is(path):
         return FileResponse(path)
     try:
         return FileResponse(_play_file(sound_id, path), media_type="audio/mpeg")
     except Exception as e:
         log.exception("transcode failed for %s", path)
         raise HTTPException(500, f"cannot decode {path.suffix} file: {e}")
+
+
+# ---- playback pre-transcode ----
+# warm the play cache ahead of auditioning, least confident prediction first:
+# uncertain sounds sit between clusters and are the ones the user clicks, while
+# confident ones merge into their cluster (layout.PRED_PULL) and rarely need a
+# listen — those stay on-demand
+PRECACHE_MAX_CONF = 0.9
+_precache_wake = threading.Event()
+_precache_failed: set[int] = set()
+
+
+def _precache_loop():
+    while True:
+        _precache_wake.wait()
+        _precache_wake.clear()
+        for cand in store.audition_candidates(PRECACHE_MAX_CONF):
+            if embed_worker.status["running"] or embed_worker.status["pending"]:
+                break  # embedding is CPU-hungry; its layout refit re-wakes us
+            if _precache_wake.is_set():
+                break  # predictions changed; re-query for the new order
+            sid = cand["id"]
+            path = AUDIO_DIR / cand["filepath"]
+            if (sid in _precache_failed or not path.exists()
+                    or (PLAY_DIR / f"{sid}.mp3").exists() or _served_as_is(path)):
+                continue
+            try:
+                _play_file(sid, path)
+            except Exception:
+                log.exception("pre-transcode failed for %s", path)
+                _precache_failed.add(sid)
+            time.sleep(0.2)  # let an on-demand /audio request grab the play lock
 
 
 @app.get("/")
@@ -305,6 +342,8 @@ def main():
     embed_worker = EmbedWorker(store, AUDIO_DIR, on_embedded=lambda: mark_dirty("base"))
     embed_worker.enqueue_missing()
     threading.Thread(target=_auto_layout_loop, daemon=True).start()
+    threading.Thread(target=_precache_loop, daemon=True).start()
+    _precache_wake.set()  # work through any backlog from previous sessions
 
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{args.port}")).start()

@@ -191,6 +191,19 @@ class Store:
             )
             self._conn.commit()
 
+    def audition_candidates(self, max_conf: float) -> list[dict]:
+        """Unlabeled sounds with a file whose prediction is less confident
+        than max_conf (or missing entirely), least confident first. Sounds
+        without a prediction sort last: when a classifier exists they are the
+        not-yet-embedded ones, which can't be auditioned from the map yet."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, filepath FROM sounds WHERE label IS NULL AND file_deleted=0 "
+                "AND (pred_conf IS NULL OR pred_conf < ?) "
+                "ORDER BY pred_conf IS NULL, pred_conf, id", (max_conf,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def filepath(self, sound_id: int) -> str | None:
         with self._lock:
             row = self._conn.execute("SELECT filepath FROM sounds WHERE id=?", (sound_id,)).fetchone()
