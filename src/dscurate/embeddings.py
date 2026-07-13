@@ -97,7 +97,8 @@ class EmbedWorker:
         self.audio_dir = audio_dir
         self.on_embedded = on_embedded
         self.queue = queue.Queue()
-        self.status = {"pending": 0, "embedded": 0, "failed": 0, "message": "idle"}
+        self.status = {"pending": 0, "running": False, "embedded": 0, "failed": 0,
+                       "message": "idle"}
         self._embedder = Embedder()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -121,6 +122,7 @@ class EmbedWorker:
             path = self.audio_dir / fp
             if not path.exists():
                 continue
+            self.status["running"] = True  # the in-flight item isn't in qsize()
             try:
                 if not self._embedder.model_names:
                     self._embedder.load(self.status)
@@ -133,6 +135,8 @@ class EmbedWorker:
             except Exception:
                 log.exception("failed to embed sound %s", sound_id)
                 self.status["failed"] += 1
+            finally:
+                self.status["running"] = False
             self.status["pending"] = self.queue.qsize()
             if self.queue.empty():
                 self.status["message"] = "idle"

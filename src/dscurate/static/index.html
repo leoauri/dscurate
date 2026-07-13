@@ -269,9 +269,10 @@ function update(st) {
       : (d.message ? `done: ${d.message}` : "idle"),
     d.error, d.running);
   setStatus("st-embed",
-    e.pending > 0 ? `${e.message} (${e.pending} queued)` :
-    e.embedded > 0 ? `${e.embedded} embedded${e.failed ? `, ${e.failed} failed` : ""}` : "idle",
-    e.failed > 0 && e.embedded === 0, e.pending > 0);
+    e.running || e.pending > 0
+      ? `${e.message}${e.pending > 0 ? ` (${e.pending} queued)` : ""}`
+      : e.embedded > 0 ? `${e.embedded} embedded${e.failed ? `, ${e.failed} failed` : ""}` : "idle",
+    e.failed > 0 && e.embedded === 0, e.running || e.pending > 0);
   setStatus("st-layout", l.running ? (l.message || "fitting…") : (l.message || "idle"),
     false, l.running);
   $("btn-download").disabled = d.running;
