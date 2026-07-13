@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 
 CLAP_MODEL = "laion/clap-htsat-unfused"
 CLAP_SR = 48000
+# cap decoded audio for embedding: CLAP crops to ~10s and aesthetics averages
+# 10s windows, while an uncapped hour-long field recording OOMs the process
+MAX_EMBED_SECONDS = 120
 AES_KEYS = ("CE", "CU", "PC", "PQ")
 AES_WEIGHT = 0.5  # contribution of the 4 aesthetics dims relative to unit-norm CLAP
 
@@ -60,7 +63,7 @@ class Embedder:
 
     def embed(self, path: Path) -> np.ndarray:
         # load once (librosa/soundfile handles mp3), feed both models in memory
-        audio, _ = librosa.load(path, sr=CLAP_SR, mono=True)
+        audio, _ = librosa.load(path, sr=CLAP_SR, mono=True, duration=MAX_EMBED_SECONDS)
         parts = []
         if self._clap is not None:
             model, processor, torch = self._clap
