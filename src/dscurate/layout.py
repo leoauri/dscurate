@@ -37,7 +37,11 @@ AUG_WEIGHT = 0.0    # probability-augmentation of the base map is DISABLED: any
                     # instant total collapse above ~1.25). Class separation is
                     # stage 2's job.
 CONTRACT = 0.35     # how far labeled points move toward their class centroid
-SEPARATE = 0.08     # how far each class centroid is pushed away from the others
+GAP_RATIO = 1.0     # gap between cluster edges, as a fraction of their mean size:
+                    # desired centroid distance = (r_a + r_b) * (1 + GAP_RATIO)
+MIN_RADIUS = 0.004  # tiny/new classes still get this much breathing room; must
+                    # stay well below typical cluster radii (~0.01) or it, not
+                    # the actual cluster size, ends up setting the gaps
 PRED_PULL = 1.0    # max pull of unlabeled points toward their predicted class
 
 
@@ -158,10 +162,11 @@ def compute_layout(store, status: dict | None = None) -> int:
 
 def apply_labels(store, status: dict | None = None) -> int:
     """Stage 2: derive display coords from base coords + labels/predictions.
-    Instant. Labeled points contract fully toward their class centroid;
-    unlabeled points contract toward their *predicted* class centroid, scaled
-    by prediction confidence — so confident predictions join the cluster and
-    uncertain sounds stay between clusters."""
+    Instant. Labeled points contract toward their class centroid; cluster
+    centers are then re-spaced so edge-to-edge gaps stay proportional to
+    cluster size (GAP_RATIO); unlabeled points move toward their *predicted*
+    class, scaled by prediction confidence — confident predictions join the
+    cluster, uncertain sounds stay between clusters."""
     status = status if status is not None else {}
     ids, coords, labels, pred_labels, pred_confs = store.base_coords()
     if not ids:
@@ -170,29 +175,43 @@ def apply_labels(store, status: dict | None = None) -> int:
 
     classes = sorted({l for l in labels if l is not None})
     if classes:
+        from itertools import combinations
+
         members = {c: [i for i, l in enumerate(labels) if l == c] for c in classes}
         centroids = {c: coords[m].mean(axis=0) for c, m in members.items()}
-        shifts = {}
         for c in classes:
-            g = centroids[c]
-            # push away from the other classes' centroids
-            if len(classes) > 1:
-                others = np.mean([centroids[o] for o in classes if o != c], axis=0)
-                d = g - others
-                n = np.linalg.norm(d)
-                shifts[c] = d / n * SEPARATE if n > 1e-9 else np.zeros(2)
-            else:
-                shifts[c] = np.zeros(2)
             m = members[c]
-            coords[m] = coords[m] * (1 - CONTRACT) + g * CONTRACT + shifts[c]
+            coords[m] = coords[m] * (1 - CONTRACT) + centroids[c] * CONTRACT
+        radii = {
+            c: max(
+                float(np.percentile(
+                    np.linalg.norm(coords[members[c]] - centroids[c], axis=1), 80)),
+                MIN_RADIUS,
+            )
+            for c in classes
+        }
+        # place cluster centers so edge-to-edge gaps match GAP_RATIO: relax
+        # pairwise toward the desired distance (also pulls far clusters closer)
+        pos = {c: centroids[c].astype(float).copy() for c in classes}
+        for _ in range(40):
+            for a, b in combinations(classes, 2):
+                d = pos[b] - pos[a]
+                dist = np.linalg.norm(d)
+                if dist < 1e-9:
+                    d, dist = np.array([1e-3, 0.0]), 1e-3
+                want = (radii[a] + radii[b]) * (1 + GAP_RATIO)
+                corr = (want - dist) * 0.3 / dist * d
+                pos[a] -= corr / 2
+                pos[b] += corr / 2
+        for c in classes:
+            coords[members[c]] += pos[c] - centroids[c]
         for i, l in enumerate(labels):
-            if l is None and pred_labels[i] in centroids and pred_confs[i]:
+            if l is None and pred_labels[i] in pos and pred_confs[i]:
                 # conf² keeps uncertain sounds between clusters while confident
                 # ones travel most of the way; PRED_PULL > CONTRACT because
                 # unlabeled points start far from the cluster, labeled inside it
                 w = PRED_PULL * pred_confs[i] ** 2
-                target = centroids[pred_labels[i]] + shifts[pred_labels[i]]
-                coords[i] = coords[i] * (1 - w) + target * w
+                coords[i] = coords[i] * (1 - w) + pos[pred_labels[i]] * w
 
     # keep everything in frame, uniformly
     lo, hi = coords.min(axis=0), coords.max(axis=0)
