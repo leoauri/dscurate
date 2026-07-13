@@ -292,6 +292,8 @@ def main():
     logging.getLogger("uvicorn.access").addFilter(
         lambda record: "/api/state" not in record.getMessage()
     )
+    # httpx logs full request URLs at INFO — including the api token in search
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(description="dscurate: iterative audio dataset curation")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
