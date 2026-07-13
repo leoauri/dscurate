@@ -1,18 +1,19 @@
 """2D layout in two layers: an acoustic UMAP base map + a fast label transform.
 
 Stage 1 (compute_layout, slow, runs ONLY when embeddings change): UMAP of the
-latent vectors — purely acoustic, no label information. Every refit is a COLD
-fit (spectral init) that is then Procrustes-aligned onto the previous layout —
-a UMAP embedding is only defined up to rotation/scale anyway, so alignment
-alone provides visual stability. Warm-starting refits from the previous layout
-was tried twice and ratchets the map toward degeneracy over tens of fits (a
-bulk download triggers a refit per embed batch): dense neighborhoods contract
-a little every warm refit — freshly added points inject extra attractive knn
-edges, and a global similarity alignment can only undo global shrinkage, not
-local collapse — and fully coincident points never re-expand because UMAP's
-repulsion gradient vanishes at zero distance, so collapse is absorbing.
-Supervision must not leak into this layer either: probability-augmented
-features (AUG_WEIGHT) made the same ratchet class-shaped.
+latent vectors — purely acoustic, no label information. Refits warm-start from
+the previous base layout (new points initialize at their nearest already-placed
+neighbor), are Procrustes-aligned onto it, and the frame is then re-normalized
+to full span EVERY fit. That normalization is load-bearing: Procrustes takes
+its scale from the previous layout, so a once-shrunken layout otherwise crushes
+every later fit into itself — an absorbing state we hit in production (hundreds
+of points on one pixel). Cold refits were tried instead of warm starts and are
+NOT visually stable: each fit re-derives the whole arrangement, and a handful
+of new points can tip the spectral init into a different eigenbasis,
+rearranging the map in ways no rigid alignment can undo (the map "flips").
+Supervision must not leak into this layer: probability-augmented features
+(AUG_WEIGHT) gave warm refits attractive within-class knn edges that ratcheted
+classes tighter every fit.
 
 Stage 2 (apply_labels, instant, runs whenever labels change): labeled points
 contract toward their class centroid and class centroids push apart; unlabeled
@@ -33,6 +34,7 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
+INIT_SCALE = 10.0   # stored coords are ~[0,1]; UMAP layouts naturally span ~10s
 AUG_WEIGHT = 0.0    # probability-augmentation of the base map is DISABLED: any
                     # positive weight lets warm-started refits ratchet classes
                     # tighter every fit (4x spread loss over ~60 fits at 1.0;
@@ -119,6 +121,21 @@ def compute_layout(store, status: dict | None = None) -> int:
     prev = {sid: prev_coords[i] for i, sid in enumerate(prev_ids)}
     shared = [i for i, sid in enumerate(ids) if sid in prev]
 
+    init = "spectral"
+    if len(shared) >= 3:
+        from sklearn.neighbors import NearestNeighbors
+
+        prev_pts = np.array([prev[ids[i]] for i in shared])
+        init_arr = np.empty((len(ids), 2))
+        new_idx = [i for i in range(len(ids)) if ids[i] not in prev]
+        init_arr[shared] = prev_pts
+        if new_idx:
+            nn = NearestNeighbors(n_neighbors=1, metric="cosine").fit(X[shared])
+            nearest = nn.kneighbors(X[new_idx], return_distance=False)[:, 0]
+            rng = np.random.default_rng(0)
+            init_arr[new_idx] = prev_pts[nearest] + rng.normal(0, 0.01, (len(new_idx), 2))
+        init = init_arr * INIT_SCALE
+
     import umap  # deferred: slow import
 
     n_neighbors = min(15, len(ids) - 1)
@@ -127,6 +144,8 @@ def compute_layout(store, status: dict | None = None) -> int:
         n_neighbors=n_neighbors,
         min_dist=0.1,
         metric="cosine",
+        init=init,
+        n_epochs=150 if isinstance(init, np.ndarray) else None,
         random_state=42,
     )
     status["message"] = f"fitting UMAP on {len(ids)} sounds"

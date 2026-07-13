@@ -341,7 +341,6 @@ function renderClasses() {
                    `The class and its embeddings are kept, so new downloads can still be predicted as "${c}".`)) return;
       const r = await fetch(`/api/class/${encodeURIComponent(c)}`, { method: "DELETE" });
       const d = await r.json();
-      selected.clear();
       setStatus("st-layout", `deleted files of ${d.deleted} sounds in class "${c}"`);
       pollNow();
     };
