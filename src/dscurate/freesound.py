@@ -170,6 +170,8 @@ def iter_search(query: str, client: httpx.Client, api_key: str, status=None, sto
     """Yield sound metadata dicts for a CC0 text search, in relevance order."""
     page = 1
     while True:
+        if status is not None:
+            status["message"] = f"searching {query!r} (page {page})…"
         resp = _request(
             client,
             f"{API_ROOT}/search/text/",
@@ -197,12 +199,13 @@ def iter_search(query: str, client: httpx.Client, api_key: str, status=None, sto
 
 
 def _download_original(
-    client: httpx.Client, sound_id: int, dest: Path, status=None, stop_flag=None
+    client: httpx.Client, meta: dict, dest: Path, status=None, stop_flag=None
 ) -> None:
+    total_mb = (meta.get("filesize") or 0) / 1048576
     for attempt in (0, 1):
         resp = _request(
             client,
-            f"{API_ROOT}/sounds/{sound_id}/download/",
+            f"{API_ROOT}/sounds/{meta['id']}/download/",
             headers={"Authorization": f"Bearer {oauth.token()}"},
             stream=True,
             status=status,
@@ -214,9 +217,19 @@ def _download_original(
                 oauth.refresh()
                 continue
             resp.raise_for_status()
+            done = 0
             with open(dest, "wb") as f:
                 for chunk in resp.iter_bytes(1 << 16):
+                    if stop_flag is not None and stop_flag.is_set():
+                        raise Stopped()
                     f.write(chunk)
+                    done += len(chunk)
+                    if status is not None:
+                        of_total = f" / {total_mb:.1f}" if total_mb else ""
+                        status["message"] = (
+                            f"downloading {meta['name']!r}: "
+                            f"{done / 1048576:.1f}{of_total} MB"
+                        )
             return
         finally:
             resp.close()
@@ -259,8 +272,9 @@ def download_batch(
                 ext = meta.get("type") or "wav"
                 fname = f"{meta['id']}.{ext}"
                 fpath = audio_dir / fname
+                status["message"] = f"requesting {meta['name']!r}…"
                 try:
-                    _download_original(client, meta["id"], fpath, status, stop_flag)
+                    _download_original(client, meta, fpath, status, stop_flag)
                 except (httpx.HTTPError, FreesoundError, Stopped) as e:
                     fpath.unlink(missing_ok=True)
                     if isinstance(e, (FreesoundError, Stopped)):

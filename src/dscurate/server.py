@@ -288,6 +288,10 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 def main():
     global store, embed_worker, DATA_DIR, AUDIO_DIR
     logging.basicConfig(level=logging.INFO)
+    # the frontend polls /api/state every ~1s; keep that out of the access log
+    logging.getLogger("uvicorn.access").addFilter(
+        lambda record: "/api/state" not in record.getMessage()
+    )
     parser = argparse.ArgumentParser(description="dscurate: iterative audio dataset curation")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)

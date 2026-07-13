@@ -31,6 +31,8 @@
                 white-space: pre-wrap; }
   .statusline .tag { color: #8a8f9a; }
   .statusline.err { color: #e08a8a; }
+  .statusline.busy .tag { color: #e8c46a; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
   #oauth-box { padding: 8px; border-radius: 5px; background: #14161b; margin-bottom: 6px; }
   .ok { color: #9fd49f; }
   .classrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
@@ -219,9 +221,10 @@ function applyState(st, animate) {
 }
 let didInitialFit = false;
 
-function setStatus(id, text, err) {
+function setStatus(id, text, err, busy) {
   const el = $(id);
   el.classList.toggle("err", !!err);
+  el.classList.toggle("busy", !!busy);
   el.innerHTML = `<span class="tag">${id.slice(3)}</span> `;
   el.appendChild(document.createTextNode(text));
 }
@@ -264,13 +267,15 @@ function update(st) {
     d.running
       ? `${d.message || "…"}\n${((d.total_bytes||0)/1048576).toFixed(1)} MB total, ${d.downloaded_count||0} new`
       : (d.message ? `done: ${d.message}` : "idle"),
-    d.error);
+    d.error, d.running);
   setStatus("st-embed",
     e.pending > 0 ? `${e.message} (${e.pending} queued)` :
     e.embedded > 0 ? `${e.embedded} embedded${e.failed ? `, ${e.failed} failed` : ""}` : "idle",
-    e.failed > 0 && e.embedded === 0);
-  setStatus("st-layout", l.running ? (l.message || "fitting…") : (l.message || "idle"));
+    e.failed > 0 && e.embedded === 0, e.pending > 0);
+  setStatus("st-layout", l.running ? (l.message || "fitting…") : (l.message || "idle"),
+    false, l.running);
   $("btn-download").disabled = d.running;
+  $("btn-download").textContent = d.running ? "downloading…" : "Download";
 
   const osig = JSON.stringify(st.oauth);
   if (osig !== lastOauthSig) { renderOauth(st.oauth); lastOauthSig = osig; }
@@ -383,8 +388,13 @@ $("btn-stopaudio").onclick = stopAudio;
 window.addEventListener("keydown", e => { if (e.key === "Escape") stopAudio(); });
 
 // ---- buttons ----
-$("btn-download").onclick = () =>
-  post("/api/download", { query: $("query").value, max_mb: +$("maxmb").value });
+$("btn-download").onclick = async () => {
+  $("btn-download").disabled = true;   // instant feedback; poll takes over
+  setStatus("st-download", "starting…", false, true);
+  try { await post("/api/download", { query: $("query").value, max_mb: +$("maxmb").value }); }
+  catch (e) { /* post() already showed the error */ }
+  pollNow();
+};
 $("btn-stop").onclick = () => post("/api/stop");
 $("btn-embed").onclick = () => post("/api/embed");
 $("btn-layout").onclick = () => post("/api/layout");
