@@ -31,8 +31,10 @@ uv run dscurate            # opens http://127.0.0.1:8765
    Sounds already present are skipped; oversized files that don't fit the
    remaining budget are passed over in favor of smaller ones.
 2. **Embedding & layout run automatically.** Each file is embedded the moment
-   it lands (CLAP `laion/clap-htsat-unfused` 512-d + Audiobox Aesthetics
-   CE/CU/PC/PQ, concatenated). The 2D map has two stages: a UMAP base layout
+   it lands (CLAP `laion/clap-htsat-fused` 512-d + Audiobox Aesthetics
+   CE/CU/PC/PQ + 13 librosa acoustic descriptors; each block is unit-normalized
+   per sound and weighted, making the weights interpretable mixing fractions
+   of the cosine metric). The 2D map has two stages: a UMAP base layout
    that refits when embeddings or labels change (warm-started from the
    previous layout and Procrustes-aligned to it, so refits drift rather than
    jump), plus an instant label transform — labeled sounds contract toward
