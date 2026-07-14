@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS sounds (
     pred_label TEXT,                 -- classifier prediction (NULL if <2 trainable classes)
     pred_conf REAL                   -- prediction confidence, normalized to [0,1]
 );
+
+-- tombstones: sound ids the user discarded outright (no anchor kept), so a
+-- later download of the same query doesn't drag them back in.
+CREATE TABLE IF NOT EXISTS rejected (
+    id INTEGER PRIMARY KEY
+);
 """
 
 MIGRATIONS = [
@@ -176,6 +182,17 @@ class Store:
         ).fetchall()
         return [(r["id"], r["filepath"], bool(r["has_emb"])) for r in rows]
 
+    def filepaths_for_ids(self, ids: list[int]) -> list[tuple[int, str, str | None, bool]]:
+        """(id, filepath, label, has_embedding) for each id that still exists."""
+        if not ids:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, filepath, label, embedding IS NOT NULL AS has_emb FROM sounds "
+                f"WHERE id IN ({','.join('?' * len(ids))})", ids
+            ).fetchall()
+        return [(r["id"], r["filepath"], r["label"], bool(r["has_emb"])) for r in rows]
+
     def mark_files_deleted(self, ids: list[int]):
         with self._lock:
             self._conn.executemany(
@@ -213,3 +230,18 @@ class Store:
         with self._lock:
             self._conn.executemany("DELETE FROM sounds WHERE id=?", [(i,) for i in ids])
             self._conn.commit()
+
+    def reject_sounds(self, ids: list[int]):
+        """Tombstone these sound ids so future downloads skip them."""
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO rejected (id) VALUES (?)", [(i,) for i in ids]
+            )
+            self._conn.commit()
+
+    def is_rejected(self, sound_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM rejected WHERE id=?", (sound_id,)
+            ).fetchone()
+        return row is not None

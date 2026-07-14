@@ -265,8 +265,8 @@ def download_batch(
                 if remaining < MIN_REMAINING:
                     status["message"] = "size budget reached"
                     break
-                if store.has_sound(meta["id"]):
-                    continue
+                if store.has_sound(meta["id"]) or store.is_rejected(meta["id"]):
+                    continue  # already have it, or user discarded it earlier
                 if meta.get("filesize", 0) > remaining:
                     continue  # doesn't fit — try smaller results further down
                 ext = meta.get("type") or "wav"

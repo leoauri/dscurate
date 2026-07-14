@@ -82,15 +82,17 @@
   <div style="margin-top:6px">
     <span id="selinfo">0 selected</span>
     <button id="btn-unlabel">clear label</button>
+    <button id="btn-delete" class="danger">delete</button>
   </div>
 
   <h2>Playback</h2>
   <button id="btn-stopaudio">&#9632; stop sound</button>
   <span id="nowplaying"></span>
-  <small>drag = box-select · click point = play + select ·
+  <small>drag = lasso-select · click point = play + select ·
     click class name = assign to selection · two-finger scroll = pan ·
     pinch / ctrl+scroll = zoom · right-drag / space-drag = pan ·
-    f = fit all · Esc = stop sound · 1–9 = assign selection to class · 0 = clear label<br>
+    f = fit all · Esc = stop sound · 1–9 = assign selection to class · 0 = clear label ·
+    Del = delete selection<br>
     &#9679; labeled · &#9670; unlabeled (tinted by prediction) · &#9675; deleted anchor</small>
 
   <h2>Dataset</h2>
@@ -170,9 +172,12 @@ function draw() {
       ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
     }
   }
-  if (box) {
-    ctx.strokeStyle = "#e8c46a"; ctx.setLineDash([4,3]);
-    ctx.strokeRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+  if (lasso && lasso.pts.length) {
+    ctx.strokeStyle = "#e8c46a"; ctx.setLineDash([4,3]); ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(lasso.pts[0][0], lasso.pts[0][1]);
+    for (const [x, y] of lasso.pts) ctx.lineTo(x, y);
+    ctx.closePath(); ctx.stroke();
     ctx.setLineDash([]);
   }
   ctx.restore();
@@ -379,6 +384,22 @@ $("btn-addclass").onclick = () => {
 $("newclass").addEventListener("keydown", e => { if (e.key === "Enter") $("btn-addclass").click(); });
 $("btn-unlabel").onclick = () => assignLabel(null);
 
+async function deleteSelected() {
+  if (!selected.size) { $("selinfo").textContent = "select some sounds first"; return; }
+  const ids = [...selected];  // snapshot: selection may change before the POST lands
+  if (!confirm(`Delete the audio of ${ids.length} selected sound${ids.length > 1 ? "s" : ""}?\n` +
+               `Labeled ones are kept as training anchors; the rest are removed.`)) return;
+  try {
+    const d = await post("/api/delete", { ids });
+    selected.clear();
+    $("selinfo").textContent = "0 selected";
+    setStatus("st-layout",
+      `deleted ${d.deleted} sounds` + (d.kept ? ` (${d.kept} kept as anchors)` : ""));
+  } catch (e) { /* post() already showed the error */ }
+  pollNow();  // resync: labeled points become rings, unlabeled ones vanish
+}
+$("btn-delete").onclick = deleteSelected;
+
 // ---- playback ----
 function playSound(s) {
   stopAudio();
@@ -415,7 +436,18 @@ $("btn-embed").onclick = () => post("/api/embed");
 $("btn-layout").onclick = () => post("/api/layout");
 
 // ---- canvas interaction ----
-let box = null, panning = null, spaceDown = false;
+let lasso = null, panning = null, spaceDown = false;
+
+// even-odd ray cast: is (px,py) inside the polygon given as [[x,y],...]?
+function pointInPoly(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > py) !== (yj > py) &&
+        px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
 window.addEventListener("keydown", e => { if (e.code === "Space") spaceDown = true; });
 window.addEventListener("keyup", e => { if (e.code === "Space") spaceDown = false; });
 
@@ -434,7 +466,7 @@ canvas.addEventListener("pointerdown", e => {
   canvas.setPointerCapture(e.pointerId);  // keep getting move/up outside the canvas
   const px = e.offsetX, py = e.offsetY;
   if (e.button === 2 || spaceDown) { panning = { px, py }; return; }
-  box = { x0: px, y0: py, x1: px, y1: py, moved: false };
+  lasso = { pts: [[px, py]], moved: false };
 });
 canvas.addEventListener("contextmenu", e => e.preventDefault());
 canvas.addEventListener("pointermove", e => {
@@ -445,9 +477,10 @@ canvas.addEventListener("pointermove", e => {
     panning = { px, py };
     draw(); return;
   }
-  if (box) {
-    box.x1 = px; box.y1 = py;
-    if (Math.abs(box.x1-box.x0) + Math.abs(box.y1-box.y0) > 6) box.moved = true;
+  if (lasso) {
+    const [sx, sy] = lasso.pts[0];
+    if (Math.abs(px-sx) + Math.abs(py-sy) > 6) lasso.moved = true;
+    lasso.pts.push([px, py]);
     draw(); return;
   }
   const s = hit(px, py);
@@ -463,19 +496,17 @@ canvas.addEventListener("pointermove", e => {
 });
 canvas.addEventListener("pointerup", e => {
   if (panning) { panning = null; return; }
-  if (!box) return;
-  const b = box; box = null;
-  if (b.moved) {
-    const [xa, xb] = [Math.min(b.x0,b.x1), Math.max(b.x0,b.x1)];
-    const [ya, yb] = [Math.min(b.y0,b.y1), Math.max(b.y0,b.y1)];
+  if (!lasso) return;
+  const l = lasso; lasso = null;
+  if (l.moved) {
     if (!e.shiftKey) selected.clear();
     for (const s of sounds) {
       if (s.ax == null) continue;
       const [sx, sy] = toScreen(s);
-      if (sx >= xa && sx <= xb && sy >= ya && sy <= yb) selected.add(s.id);
+      if (pointInPoly(sx, sy, l.pts)) selected.add(s.id);
     }
   } else {
-    const s = hit(b.x0, b.y0);
+    const s = hit(l.pts[0][0], l.pts[0][1]);
     if (!e.shiftKey) selected.clear();
     if (s) {
       selected.has(s.id) && e.shiftKey ? selected.delete(s.id) : selected.add(s.id);
@@ -552,6 +583,7 @@ window.addEventListener("keydown", e => {
     if (c) assignLabel(c);
   }
   if (e.key === "0") assignLabel(null);
+  if (e.key === "Delete" || e.key === "Backspace") deleteSelected();
 });
 
 resize();

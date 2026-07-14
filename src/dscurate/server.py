@@ -94,6 +94,10 @@ class LabelReq(BaseModel):
     label: str | None  # None clears the label
 
 
+class IdsReq(BaseModel):
+    ids: list[int]
+
+
 class CodeReq(BaseModel):
     code: str
 
@@ -182,6 +186,29 @@ def set_label(req: LabelReq):
     # edits never trigger a UMAP refit (refits ratchet class contraction)
     mark_dirty("labels")
     return {"ok": True}
+
+
+@app.post("/api/delete")
+def discard_sounds(req: IdsReq):
+    """Delete the audio files of the selected sounds, sweeping a cluster clean.
+    A labeled+embedded sound is kept (label + embedding) as a training anchor —
+    that auditioning work is the whole point of curating, so it survives even
+    when caught in the lasso. Everything else (unlabeled junk, or a sound with
+    no embedding to anchor on) is removed outright: row and file both gone."""
+    if not req.ids:
+        raise HTTPException(400, "no ids given")
+    items = store.filepaths_for_ids(req.ids)
+    for sid, fp, _, _ in items:
+        (AUDIO_DIR / fp).unlink(missing_ok=True)
+        (PLAY_DIR / f"{sid}.mp3").unlink(missing_ok=True)
+    keep = [sid for sid, _, label, has_emb in items if label and has_emb]
+    drop = [sid for sid, _, label, has_emb in items if not (label and has_emb)]
+    store.mark_files_deleted(keep)
+    store.reject_sounds(drop)  # tombstone so a re-run of the query skips them
+    store.delete_sounds(drop)
+    # keep: embeddings + labels unchanged, so no layout refit (as delete_class);
+    # drop: their points simply vanish from the next /api/state — no refit needed
+    return {"ok": True, "deleted": len(items), "kept": len(keep)}
 
 
 @app.delete("/api/class/{label}")
