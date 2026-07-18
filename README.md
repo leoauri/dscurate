@@ -34,19 +34,19 @@ uv run dscurate            # opens http://127.0.0.1:8765
    it lands (CLAP `laion/clap-htsat-fused` 512-d + Audiobox Aesthetics
    CE/CU/PC/PQ + 13 librosa acoustic descriptors; each block is unit-normalized
    per sound and weighted, making the weights interpretable mixing fractions
-   of the cosine metric). The 2D map has two stages: a UMAP base layout
-   that refits when embeddings or labels change (warm-started from the
-   previous layout and Procrustes-aligned to it, so refits drift rather than
-   jump), plus an instant label transform — labeled sounds contract toward
-   their class centroid and class centroids push apart — for immediate
-   feedback while the refit runs. The base fit is supervised through a
-   classifier: a logistic regression trained on your labels scores every
-   sound and the predicted class probabilities are appended to the latents,
-   so *unlabeled* sounds drift toward the class they're predicted to belong
-   to. The effect needs ≥2 classes with ≥2 examples each, and strengthens
-   with more (and more balanced) labels. First embed run downloads model
-   weights from Hugging Face.
-3. **Curate** — box-drag to select points, click a class name to assign
+   of the cosine metric). The 2D map has two layers. A UMAP **base layout** —
+   purely acoustic, no label information — refits when embeddings change
+   (warm-started from the previous layout and Procrustes-aligned to it, so
+   refits drift rather than jump). On top of it, an **instant label
+   transform** runs whenever labels change: labeled sounds contract toward
+   their class centroid and class centroids push apart, and *unlabeled*
+   sounds are pulled toward their predicted class centroid, scaled by a
+   classifier's confidence — a logistic regression trained on your labels
+   over the full latents. Confident predictions merge into the cluster;
+   uncertain ones stay between clusters. The effect needs ≥2 classes with ≥2
+   examples each, and strengthens with more (and more balanced) labels. First
+   embed run downloads model weights from Hugging Face.
+3. **Curate** — lasso-drag to select points, click a class name to assign
    (create any class you like; `yes`/`no` are pre-seeded). Click a point to
    play it; ■ or Esc stops playback. `delete` on a class removes those sounds
    *and their files* — then Download again to top the dataset back up to the
@@ -57,7 +57,9 @@ Data lives in `data/` (sqlite + audio files), gitignored.
 ## Notes
 
 - Original files come in whatever format was uploaded (wav/aiff/flac/mp3/ogg…).
-  Browser playback covers the common ones; embedding decodes via libsndfile.
+  Formats the browser can't play natively (and large or high-bit-depth files)
+  are transcoded on first play into a cached low-bitrate mono mp3 for fast
+  in-browser auditioning; embedding decodes the originals via libsndfile.
 - Embedding models load lazily and independently: if one fails to load, the
   other still works (see server log).
 
