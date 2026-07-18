@@ -60,3 +60,8 @@ Data lives in `data/` (sqlite + audio files), gitignored.
   Browser playback covers the common ones; embedding decodes via libsndfile.
 - Embedding models load lazily and independently: if one fails to load, the
   other still works (see server log).
+
+## License & citation
+
+MIT-licensed (see `LICENSE`). If you use dscurate in your research, please
+cite it — see `CITATION.cff`.

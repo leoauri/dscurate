@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: dscurate
+message: >-
+  If you use this software in your research, please cite it using the
+  metadata from this file.
+type: software
+authors:
+  - given-names: Leonardo
+    family-names: Auri
+    email: auri@campus.tu-berlin.de
+    affiliation: TU Berlin
+abstract: >-
+  Iterative audio dataset curation: pull CC0 sounds from Freesound, embed
+  them with audio characteristic models, and curate them on a 2D map in the
+  browser.
+license: MIT
+version: 0.1.0
+date-released: 2026-07-18
