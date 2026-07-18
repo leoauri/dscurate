@@ -210,7 +210,13 @@ function applyState(st, animate) {
     const o = old.get(s.id);
     return { ...s, ax: o ? o.ax : s.x, ay: o ? o.ay : s.y };
   });
-  for (const s of sounds) if (pendingLabels.has(s.id)) s.label = pendingLabels.get(s.id);
+  // reconcile optimistic labels: retire one only once this authoritative state
+  // agrees (server caught up); otherwise keep painting it over the stale value,
+  // so a poll response that predates our label commit can't flip us to a diamond.
+  for (const s of sounds) if (pendingLabels.has(s.id)) {
+    if (s.label === pendingLabels.get(s.id)) pendingLabels.delete(s.id);
+    else s.label = pendingLabels.get(s.id);
+  }
   for (const id of [...selected]) if (!sounds.some(s => s.id === id)) selected.delete(id);
   for (const c of st.classes) if (!classes.includes(c)) classes.push(c);
   const sig = classes.join("|") + "::" + sounds.map(s => s.label).join(",");
@@ -356,7 +362,10 @@ function renderClasses() {
 
 // optimistic labels: applied locally before the POST resolves, and re-applied
 // over poll responses that raced past the in-flight request (slow tunnels).
-const pendingLabels = new Map();  // id -> label while its POST is in flight
+// An entry lives until a poll response confirms the server holds this label
+// (retired in applyState) — not when the POST resolves, since a state read
+// that predates the commit can still be in flight and would revert the point.
+const pendingLabels = new Map();  // id -> label until the server confirms it
 async function assignLabel(label) {
   if (!selected.size) { $("selinfo").textContent = "select some sounds first"; return; }
   const ids = [...selected];  // snapshot: selection may change before the POST lands
@@ -371,7 +380,8 @@ async function assignLabel(label) {
     applyState(await r.json(), false);
     return;
   }
-  for (const id of ids) if (pendingLabels.get(id) === label) pendingLabels.delete(id);
+  // success: leave the entries in place; applyState retires each once a poll
+  // response shows the server has caught up to this label.
 }
 
 $("btn-addclass").onclick = () => {
