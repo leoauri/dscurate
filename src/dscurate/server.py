@@ -8,6 +8,7 @@ Three things run concurrently:
 
 import argparse
 import logging
+import os
 import re
 import threading
 import time
@@ -28,8 +29,15 @@ log = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 AUDIO_DIR = DATA_DIR / "audio"
-PLAY_DIR = DATA_DIR / "play"
+THUMB_DIR = DATA_DIR / "thumb"
 STATIC_DIR = Path(__file__).parent / "static"
+
+def _thumb_readme_text() -> str:
+    return (
+        "These files are low-quality versions generated for preview.\n"
+        "They are cached transcodes used for fast in-browser auditioning, not originals.\n"
+        f"Originals live in {os.path.relpath(AUDIO_DIR, THUMB_DIR)}\n"
+    )
 
 app = FastAPI(title="dscurate")
 store: Store = None  # initialized in main()
@@ -200,7 +208,7 @@ def discard_sounds(req: IdsReq):
     items = store.filepaths_for_ids(req.ids)
     for sid, fp, _, _ in items:
         (AUDIO_DIR / fp).unlink(missing_ok=True)
-        (PLAY_DIR / f"{sid}.mp3").unlink(missing_ok=True)
+        (THUMB_DIR / f"{sid}.mp3").unlink(missing_ok=True)
     keep = [sid for sid, _, label, has_emb in items if label and has_emb]
     drop = [sid for sid, _, label, has_emb in items if not (label and has_emb)]
     store.mark_files_deleted(keep)
@@ -219,7 +227,7 @@ def delete_class(label: str):
     items = store.filepaths_for_label(label)
     for sid, fp, _ in items:
         (AUDIO_DIR / fp).unlink(missing_ok=True)
-        (PLAY_DIR / f"{sid}.mp3").unlink(missing_ok=True)
+        (THUMB_DIR / f"{sid}.mp3").unlink(missing_ok=True)
     store.mark_files_deleted([i for i, _, has_emb in items if has_emb])
     store.delete_sounds([i for i, _, has_emb in items if not has_emb])
     # no mark_dirty: embeddings and labels are unchanged, so the layout inputs
@@ -275,7 +283,7 @@ def _served_as_is(path: Path) -> bool:
 
 def _play_file(sound_id: int, src: Path) -> Path:
     """Return a cached low-bitrate mono mp3 of src, transcoding on first use."""
-    dest = PLAY_DIR / f"{sound_id}.mp3"
+    dest = THUMB_DIR / f"{sound_id}.mp3"
     with _play_lock:  # serialize: concurrent decodes of big files spike memory
         if dest.exists():
             return dest
@@ -283,7 +291,10 @@ def _play_file(sound_id: int, src: Path) -> Path:
         import soundfile as sf
 
         audio, _ = librosa.load(str(src), sr=PLAY_SR, mono=True)
-        PLAY_DIR.mkdir(parents=True, exist_ok=True)
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        readme = THUMB_DIR / "README"
+        if not readme.exists():
+            readme.write_text(_thumb_readme_text())
         tmp = dest.with_suffix(".tmp.mp3")
         sf.write(tmp, audio, PLAY_SR, format="MP3")
         tmp.rename(dest)
@@ -327,7 +338,7 @@ def _precache_loop():
             sid = cand["id"]
             path = AUDIO_DIR / cand["filepath"]
             if (sid in _precache_failed or not path.exists()
-                    or (PLAY_DIR / f"{sid}.mp3").exists() or _served_as_is(path)):
+                    or (THUMB_DIR / f"{sid}.mp3").exists() or _served_as_is(path)):
                 continue
             try:
                 _play_file(sid, path)
@@ -346,7 +357,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def main():
-    global store, embed_worker, DATA_DIR, AUDIO_DIR, PLAY_DIR
+    global store, embed_worker, DATA_DIR, AUDIO_DIR, THUMB_DIR
     logging.basicConfig(level=logging.INFO)
     # the frontend polls /api/state every ~1s; keep that out of the access log
     logging.getLogger("uvicorn.access").addFilter(
@@ -362,7 +373,7 @@ def main():
 
     DATA_DIR = args.data_dir
     AUDIO_DIR = DATA_DIR / "audio"
-    PLAY_DIR = DATA_DIR / "play"
+    THUMB_DIR = DATA_DIR / "thumb"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(DATA_DIR / "dscurate.sqlite")
 
