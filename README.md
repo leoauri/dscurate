@@ -40,10 +40,11 @@ uv run dscurate            # opens http://127.0.0.1:8765
    refits drift rather than jump). On top of it, an **instant label
    transform** runs whenever labels change: labeled sounds contract toward
    their class centroid and class centroids push apart, and *unlabeled*
-   sounds are pulled toward their predicted class centroid, scaled by a
-   classifier's confidence — a logistic regression trained on your labels
-   over the full latents. Confident predictions merge into the cluster;
-   uncertain ones stay between clusters. The effect needs ≥2 classes with ≥2
+   sounds are placed by their predicted class probabilities — a logistic
+   regression trained on your labels over the full latents. An 80/20 sound
+   sits 80% of the way toward the likelier cluster, a 50/50 one midway, and
+   acoustic neighbors stay together inside a cluster. Sounds unlike anything
+   you have labeled keep their acoustic position. The effect needs ≥2 classes with ≥2
    examples each, and strengthens with more (and more balanced) labels. First
    embed run downloads model weights from Hugging Face.
 3. **Curate** — lasso-drag to select points, click a class name to assign

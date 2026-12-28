@@ -74,10 +74,7 @@ def _auto_layout_loop():
         layout_status["running"] = True
         try:
             if "labels" in kinds:
-                # instant feedback first; the slow refit follows.
-                # predictions first: the label transform pulls unlabeled
-                # points toward their predicted class.
-                layout.update_predictions(store)
+                # instant feedback first; the slow refit follows
                 layout.apply_labels(store, layout_status)
                 layout_status["fits"] += 1
             if "base" in kinds:
@@ -319,7 +316,7 @@ def get_audio(sound_id: int):
 # ---- playback pre-transcode ----
 # warm the play cache ahead of auditioning, least confident prediction first:
 # uncertain sounds sit between clusters and are the ones the user clicks, while
-# confident ones merge into their cluster (layout.PRED_PULL) and rarely need a
+# confident ones merge into their cluster and rarely need a
 # listen — those stay on-demand
 PRECACHE_MAX_CONF = 0.9
 _precache_wake = threading.Event()

@@ -17,10 +17,13 @@ classes tighter every fit.
 
 Stage 2 (apply_labels, instant, runs whenever labels change): labeled points
 contract toward their class centroid and class centroids push apart; unlabeled
-points are pulled toward their *predicted* class centroid, scaled by the
-classifier's confidence (the classifier works on the full latents, not the 2D
-coords). ALL supervision lives in this layer. It re-derives display coords
-from base coords every run, so it cannot accumulate contraction, and it is
+points are placed by their predicted class probabilities (the classifier works
+on the full latents, not the 2D coords): each class offers a slot inside its
+cluster that preserves the point's acoustic neighborhood, and the point lands
+at the probability-weighted mean of its slots — 80/20 sits 80% of the way,
+50/50 midway. Sounds unlike anything labeled keep their acoustic position
+however sure the classifier is, so novelty stays visible.
+ALL supervision lives in this layer. It re-derives display coords from base coords every run, so it cannot accumulate contraction, and it is
 deterministic and instant — label edits never touch the base map.
 
 We deliberately do NOT use UMAP's own target supervision: its categorical
@@ -48,9 +51,11 @@ GAP_RATIO = 1.0     # minimum gap between cluster edges, as a fraction of their
 MIN_RADIUS = 0.004  # tiny/new classes still get this much breathing room; must
                     # stay well below typical cluster radii (~0.01) or it, not
                     # the actual cluster size, ends up setting the gaps
-PRED_PULL = 1.0     # max pull of unlabeled points toward their predicted class:
-                    # a fully confident prediction merges into the cluster — the
-                    # visual cue that it no longer needs auditioning
+FAMILIAR_K = 5      # familiarity = mean cosine distance to this many labeled sounds
+FAMILIAR_Q = 75     # percentile of the labeled sounds' own such distances up to
+                    # which a sound counts as fully familiar. At 90 the guard
+                    # rarely triggers; at 50 it cancels most of the class pull
+FAMILIAR_FALLOFF = 4.0  # how fast familiarity decays beyond that distance
 
 
 def _class_probabilities(X: np.ndarray, labels: list[str | None]):
@@ -84,13 +89,35 @@ def _store_predictions(store, ids: list[int], classes, P) -> None:
     store.set_predictions(ids, [(classes[b], float(c)) for b, c in zip(best, conf)])
 
 
-def update_predictions(store, status: dict | None = None) -> None:
-    """Refresh stored predictions from the current labels. Fast (no UMAP)."""
+def _familiarity(X: np.ndarray, labels: list[str | None], classes) -> np.ndarray:
+    """How well the labeled sounds cover each sound, in [0, 1]. 1 while its
+    distance to the nearest labeled sounds is typical of labeled sounds among
+    themselves, then falling off. A linear classifier extrapolates confidently
+    into regions it has never seen; this is what holds such sounds back."""
+    from sklearn.neighbors import NearestNeighbors
+
+    ref = X[[i for i, l in enumerate(labels) if l in classes]]
+    k = min(FAMILIAR_K, len(ref) - 1)
+    nn = NearestNeighbors(metric="cosine").fit(ref)
+    own = nn.kneighbors(n_neighbors=k)[0].mean(axis=1)  # excludes each sound itself
+    typical = max(float(np.percentile(own, FAMILIAR_Q)), 1e-9)
+    ratio = nn.kneighbors(X, n_neighbors=k)[0].mean(axis=1) / typical
+    return np.exp(-FAMILIAR_FALLOFF * np.maximum(ratio - 1.0, 0.0))
+
+
+def _predict(store):
+    """Train on the current labels, store each sound's prediction, and return
+    (classes, {id: (probabilities, familiarity)}); (None, {}) when the labels
+    can't support a classifier. Fast (no UMAP)."""
     ids, X = store.embeddings()
     if not ids:
-        return
-    classes, P = _class_probabilities(X, store.labels_for(ids))
+        return None, {}
+    labels = store.labels_for(ids)
+    classes, P = _class_probabilities(X, labels)
     _store_predictions(store, ids, classes, P)
+    if P is None:
+        return None, {}
+    return classes, dict(zip(ids, zip(P, _familiarity(X, labels, classes))))
 
 
 def _procrustes(A: np.ndarray, B: np.ndarray, pts: np.ndarray) -> np.ndarray:
@@ -112,10 +139,10 @@ def compute_layout(store, status: dict | None = None) -> int:
         status["message"] = f"need at least 5 embedded sounds, have {len(ids)}"
         return 0
 
-    cls, P = _class_probabilities(X, store.labels_for(ids))
-    _store_predictions(store, ids, cls, P)
-    if P is not None and AUG_WEIGHT > 0:
-        X = np.hstack([X, AUG_WEIGHT * P])
+    if AUG_WEIGHT > 0:
+        _, P = _class_probabilities(X, store.labels_for(ids))
+        if P is not None:
+            X = np.hstack([X, AUG_WEIGHT * P])
 
     prev_ids, prev_coords, *_ = store.base_coords()
     prev = {sid: prev_coords[i] for i, sid in enumerate(prev_ids)}
@@ -171,16 +198,19 @@ def compute_layout(store, status: dict | None = None) -> int:
 
 
 def apply_labels(store, status: dict | None = None) -> int:
-    """Stage 2: derive display coords from base coords + labels/predictions.
-    Instant. Labeled points contract toward their class centroid; cluster
+    """Stage 2: refresh predictions, then derive display coords from base
+    coords + labels + predictions. Instant. Labeled points contract toward
+    their class centroid; cluster
     centers are then re-spaced so edge-to-edge gaps stay proportional to
-    cluster size (GAP_RATIO); unlabeled points move toward their *predicted*
-    class, scaled by prediction confidence — confident predictions join the
-    cluster, uncertain sounds stay between clusters."""
+    cluster size (GAP_RATIO); unlabeled points go to the probability-weighted
+    mean of their slots in each class's cluster, held back toward their base
+    position when unfamiliar."""
     status = status if status is not None else {}
-    ids, coords, labels, pred_labels, pred_confs = store.base_coords()
+    ids, coords, labels, *_ = store.base_coords()
     if not ids:
         return 0
+    trained, predictions = _predict(store)
+    base = coords
     coords = coords.copy()
 
     classes = sorted({l for l in labels if l is not None})
@@ -218,13 +248,24 @@ def apply_labels(store, status: dict | None = None) -> int:
                 pos[b] += corr / 2
         for c in classes:
             coords[members[c]] += pos[c] - centroids[c]
-        for i, l in enumerate(labels):
-            if l is None and pred_labels[i] in pos and pred_confs[i]:
-                # conf² keeps uncertain sounds between clusters while confident
-                # ones travel most of the way; PRED_PULL > CONTRACT because
-                # unlabeled points start far from the cluster, labeled inside it
-                w = PRED_PULL * pred_confs[i] ** 2
-                coords[i] = coords[i] * (1 - w) + pos[pred_labels[i]] * w
+        free = [i for i, l in enumerate(labels) if l is None and ids[i] in predictions]
+        # a label edit can land between the two store reads; only place toward
+        # classes both of them saw
+        shared = [k for k, c in enumerate(trained or []) if c in pos]
+        if free and shared:
+            P = np.array([predictions[ids[i]][0][shared] for i in free], dtype=np.float64)
+            P /= np.maximum(P.sum(axis=1, keepdims=True), 1e-9)
+            fam = np.array([predictions[ids[i]][1] for i in free])[:, None]
+            target = np.zeros((len(free), 2))
+            for col, k in enumerate(shared):
+                c = trained[k]
+                # slot = the base-map offset shrunk (never enlarged) to the
+                # cluster's radius: linear, so acoustic neighbors stay neighbors
+                offset = base[free] - centroids[c]
+                reach = float(np.percentile(np.linalg.norm(offset, axis=1), 80))
+                shrink = min(1.0, radii[c] / max(reach, 1e-9))
+                target += P[:, [col]] * (pos[c] + offset * shrink)
+            coords[free] = base[free] * (1 - fam) + target * fam
 
     # keep everything in frame, uniformly
     lo, hi = coords.min(axis=0), coords.max(axis=0)
